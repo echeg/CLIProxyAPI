@@ -171,11 +171,11 @@
 - [x] add a Go test for any defect this task found. Re-run the affected packages; they must pass before Task 8. (No defect found, so no test was added and no package was affected; see Task 7 notes.)
 
 ### Task 8: Verify acceptance criteria
-- [ ] verify every fork invariant from Overview holds: per-key profiles, session affinity per caller, reserves and tiebreaks, disabled provider, `mode: subscription/api`, API-key fallback
-- [ ] verify `gpt-6.3-astra` is in the embedded `internal/registry/models/models.json` and the Codex `persistent`/`ultra` modes validate (`internal/thinking/validate.go` accepts `disabled` as the persistent wire effort)
-- [ ] run the full `go test ./...` and `go test -race ./sdk/cliproxy/auth/...`. No failure beyond the Baseline.
-- [ ] run `gofmt -l .` (must be empty), `go vet ./...`, and the compile check
-- [ ] re-run the Task 4 grep guard
+- [x] verify every fork invariant from Overview holds: per-key profiles, session affinity per caller, reserves and tiebreaks, disabled provider, `mode: subscription/api`, API-key fallback
+- [x] verify `gpt-6.3-astra` is in the embedded `internal/registry/models/models.json` and the Codex `persistent`/`ultra` modes validate (`internal/thinking/validate.go` accepts `disabled` as the persistent wire effort)
+- [x] run the full `go test ./...` and `go test -race ./sdk/cliproxy/auth/...`. No failure beyond the Baseline.
+- [x] run `gofmt -l .` (must be empty), `go vet ./...`, and the compile check
+- [x] re-run the Task 4 grep guard
 
 ### Task 9: [Final] Update documentation
 - [ ] update the `sdk/cliproxy/auth/` paragraph in `AGENTS.md`: session bindings are scoped by upstream `callerScope`, the fork-specific scope is gone, and new execute/selection entry points from upstream that needed the disabled-provider gate are listed. Keep upstream's own `AGENTS.md` change.
@@ -261,6 +261,12 @@
   - `routing/claude-fallback`: `models.codex.[]` exists only on live. The smoke instance has no Codex OAuth credentials, so `models.codex` is an empty array there. Not a regression (empty-array rule);
   - `routing/profiles`, `routing/activity`, `config/api-keys`, `config/api-keys/claude`, `observability/logs/storage`: identical;
   - `routing/strategy`, `config/routing/claude-fallback`, `config/oauth/providers/codex/fast-mode`, `config/optional`, `credentials/fields`, `credentials/status`: 404 on both instances (not routes in either binary), so their contract matches. Their existing neighbours were diffed too: `config/routing` is identical, `config/routing/strategy` is a scalar on both, and `credentials` has the same top level (`files`, `observed_at`, `quota_reserve_max_levels`), with `files` empty on the smoke instance.
+- **Task 8 notes** (acceptance verification, 2026-12-12, `HEAD` `24ec9892e`, no code change):
+  - fork invariants, each guard group re-run with `-count=1`, all green: per-key profiles (`test/` `TestKeyRouting*`, 7 pass), session affinity per caller (`TestSessionAffinity*`, `TestLookupAffinityFindsCallerScopedBinding`, `TestSharedProfileSticky*`: 266), reserves (`TestQuotaReserve*`, `TestSubscriptionWindows`: 360), tiebreaks and the pipeline (`TestPipeline*`, incl. `earliest-reset`/round-robin leftover ties: 146), disabled provider (`TestDisabled*`, `TestRefuseDisabled*`, `TestFilterDisabled*`, `TestOpenSessionPin*`, `TestDirectSelection*`: 77), `mode: subscription/api` (`TestProviderPolicy*`, `TestRoutingPolicyAllowsAuth`, `TestAnnotateMidStreamOverloadRetryAfterFollowsProviderPolicy`: 88), API-key fallback (`TestAPIFallback*`, `TestProviderFallbackFor*`, `TestHasAlternativeTarget*`, `TestClaudeFallback*`: 248; `test/` `TestClaude*`/`TestCodex*`: 43). Count is `--- PASS` lines, subtests included;
+  - Astra: `gpt-6.3-astra` is in the embedded `models.json` (`codex-team` and two more sections) with levels `low..max` and modes `ultra`, `persistent`. `internal/thinking/` and `models.json` are byte-identical to v8.1.23. Through `ApplyThinkingWithModelInfo` (openai-response -> codex) the wire efforts `disabled` (persistent), `max` and `xhigh` validate; `TestCodexPersistentWireEffort` (11 cases) passes. `ultra` is a Codex client picker mode (`applyCodexClientModes`, `TestCodexClientModes`, `TestCodexClientModelsResponse_*Ultra*` pass), not a wire effort: upstream rejects `reasoning.effort: "ultra"` the same way, so this is not a merge difference;
+  - `go test ./...`: exit 0, 114 packages `ok` (fresh `-count=1` run as well as the cached one), no failure, so nothing beyond the Baseline. `go test -race ./sdk/cliproxy/auth/...`: `ok` (84s), no data race;
+  - `gofmt -l .` empty, `go vet ./...` clean, compile check clean;
+  - grep guard: no `sessionBindingScope`, `sessionBindingKey` or `::key:` in any Go file.
 
 ## Post-Completion
 *Manual, user-driven. Not executed by loopai.*
