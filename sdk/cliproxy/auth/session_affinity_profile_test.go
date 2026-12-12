@@ -498,7 +498,12 @@ func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 		t.Fatalf("key A rebinding = %s, want auth-a", got.ID)
 	}
 	modelKey := canonicalModelKey(stickyProfileModel)
-	sessionKey := cliproxysession.BoundSessionIdentity("shared-session")
+	boundID := func(session string) string {
+		opts := stickyProfileOptions("explicit", session)
+		id, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		return cliproxysession.BoundSessionIdentity(id)
+	}
+	sessionKey := boundID("shared-session")
 	if authID, ok := selector.cache.Get(sessionAffinityCacheKey("codex", sessionKey, modelKey, scopeA)); !ok || authID != authA.ID {
 		t.Fatalf("key A binding = %q, %t; want auth-a under key A's caller scope", authID, ok)
 	}
@@ -523,7 +528,7 @@ func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 			t.Fatalf("shared-profile caller Pick() = %s, want its binding %s", second.ID, first.ID)
 		}
 	}
-	if _, ok := selector.cache.Get(sessionAffinityCacheKey("codex", cliproxysession.BoundSessionIdentity("shared-profile-session"), modelKey, "")); ok {
+	if _, ok := selector.cache.Get(sessionAffinityCacheKey("codex", boundID("shared-profile-session"), modelKey, "")); ok {
 		t.Fatal("caller-scoped binding was also stored without a caller scope")
 	}
 }

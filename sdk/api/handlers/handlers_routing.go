@@ -249,8 +249,12 @@ func (h *BaseAPIHandler) withRequestRoutingProfile(ctx context.Context) context.
 // an available client of a provider AutoModelProviderFilter allows among the
 // clients execution would run it on (see util.ResolveAutoModelMatching). Every
 // resolution of "auto" for one request (execution, Responses websocket pin
-// matching) must use it. Any other model name is returned unchanged.
+// matching) must use it. Any other model name, and any model under Home, which
+// dispatches "auto" itself, is returned unchanged.
 func (h *BaseAPIHandler) ResolveAutoModelForRequest(ctx context.Context, modelName string) string {
+	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
+		return modelName
+	}
 	initialSuffix := thinking.ParseSuffix(modelName)
 	if initialSuffix.ModelName != "auto" {
 		return modelName
@@ -325,9 +329,6 @@ func routedModel(model string) (string, []string) {
 // It uses no request context, so no routing profile applies; request paths use
 // ResolveAutoModelForRequest.
 func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
-	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-		return modelName
-	}
 	return h.ResolveAutoModelForRequest(context.Background(), modelName)
 }
 

@@ -46,14 +46,17 @@ func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	refusal := geminiStreamProviderDisabledRefusal(t)
 	for _, tc := range []struct {
-		name    string
-		path    string
-		forward func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage)
+		name string
+		path string
+		// rawFrame is set for streamGenerateContent, which writes the error as a raw
+		// JSON frame (no "event: error" or "data:") so the genai SDK decodes it.
+		rawFrame bool
+		forward  func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage)
 	}{
-		{"generate content", "/v1beta/models/gemini-stream-disabled-model:streamGenerateContent", func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
+		{"generate content", "/v1beta/models/gemini-stream-disabled-model:streamGenerateContent", true, func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
 			h.forwardGeminiStream(c, c.Writer.(http.Flusher), "", func(error) {}, make(chan []byte), errs)
 		}},
-		{"interactions", "/v1beta/interactions", func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
+		{"interactions", "/v1beta/interactions", false, func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
 			h.forwardInteractionsStream(c, c.Writer.(http.Flusher), func(error) {}, make(chan []byte), errs)
 		}},
 	} {
@@ -70,13 +73,20 @@ func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 
 			body := recorder.Body.String()
 			data := ""
-			for _, line := range strings.Split(body, "\n") {
-				if payload, ok := strings.CutPrefix(line, "data: "); ok {
-					data = payload
+			if tc.rawFrame {
+				if strings.HasPrefix(body, "event:") || !strings.HasSuffix(body, "\n\n") {
+					t.Fatalf("body = %q, want a raw JSON error frame", body)
 				}
-			}
-			if !strings.HasPrefix(body, "event: error\n") || data == "" {
-				t.Fatalf("body = %q, want an SSE error event", body)
+				data = strings.TrimSpace(body)
+			} else {
+				for _, line := range strings.Split(body, "\n") {
+					if payload, ok := strings.CutPrefix(line, "data: "); ok {
+						data = payload
+					}
+				}
+				if !strings.HasPrefix(body, "event: error\n") || data == "" {
+					t.Fatalf("body = %q, want an SSE error event", body)
+				}
 			}
 			errNode := ojson.Get(data, "error")
 			if code, errType, message := errNode.Get("code").String(), errNode.Get("type").String(), errNode.Get("message").String(); code != "provider_disabled" || errType != "permission_error" || message != geminiStreamDisabledMessage {
