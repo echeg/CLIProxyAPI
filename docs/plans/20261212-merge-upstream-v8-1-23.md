@@ -101,11 +101,11 @@
 ## Implementation Steps
 
 ### Task 1: Record the pre-merge baseline
-- [ ] confirm the `upstream` remote points at `https://github.com/router-for-me/CLIProxyAPI.git` and the tag `v8.1.23` resolves to `60c4f9a7395c20c140d244740a766158137efbae` (`git fetch upstream --tags` if missing)
-- [ ] on the branch's starting commit (fork `main`, before any merge), run `go build -o test-output ./cmd/server && rm test-output` and `go vet ./...`
-- [ ] run `go test ./... 2>&1 | tee` into a temp file outside the repo; list every failing package/test under "Baseline" in Technical Details of this plan, marking the two backlog flakies if they appear
-- [ ] run `go test -race ./sdk/cliproxy/auth/...` and record the result in the same Baseline note
-- [ ] re-run the dry merge (`git merge-tree --write-tree --name-only HEAD v8.1.23`) and confirm the conflicted-file list matches Context. Note any difference in the plan.
+- [x] confirm the `upstream` remote points at `https://github.com/router-for-me/CLIProxyAPI.git` and the tag `v8.1.23` resolves to `60c4f9a7395c20c140d244740a766158137efbae` (`git fetch upstream --tags` if missing)
+- [x] on the branch's starting commit (fork `main`, before any merge), run `go build -o test-output ./cmd/server && rm test-output` and `go vet ./...`
+- [x] run `go test ./... 2>&1 | tee` into a temp file outside the repo; list every failing package/test under "Baseline" in Technical Details of this plan, marking the two backlog flakies if they appear
+- [x] run `go test -race ./sdk/cliproxy/auth/...` and record the result in the same Baseline note
+- [x] re-run the dry merge (`git merge-tree --write-tree --name-only HEAD v8.1.23`) and confirm the conflicted-file list matches Context. Note any difference in the plan.
 
 ### Task 2: Merge v8.1.23 and resolve conflicts to a compiling state
 - [ ] `git merge --no-ff --no-commit v8.1.23`. In the cherry-pick zones (`claude_executor_ratelimit_headers_test.go`, `model_execution.go`, `handlers_execution.go`, `handlers_stream.go`, `gemini_handlers.go`, and `helps/transport_cache*.go` if it conflicts) take the upstream side.
@@ -190,7 +190,12 @@
 - **Binding key formats**:
   - fork (being removed): `provider::sessionID::modelKey[::key:<hash>]`, scope only for keys with their own profile;
   - upstream (adopted): `callerScope + "\x00" + provider::sessionID::modelKey` when a caller scope exists, where `callerScope` comes from `userApiKey` through `coresession.CallerScope`. Upstream also uses the caller scope in the Claude executor and Antigravity state.
-- **Baseline**: (filled by Task 1)
+- **Baseline** (Task 1, 2026-12-12, fork `main` at `957c087c5`, go1.26.5 darwin/arm64):
+  - `upstream` remote = `https://github.com/router-for-me/CLIProxyAPI.git`; tag `v8.1.23` resolves to `60c4f9a7395c20c140d244740a766158137efbae`;
+  - compile check and `go vet ./...`: clean;
+  - `go test ./...`: exit 0, 105 packages `ok`, **no failing package or test**. Neither backlog flaky (`flaky-websocket-pinned-auth-replay-close`, `plugin-oauth-tests-fail-with-repeated-runs`) failed in this run; if either fails later it is still treated as a known flaky, not a merge regression;
+  - `go test -race ./sdk/cliproxy/auth/...`: `ok` (182s);
+  - dry merge (`git merge-tree --write-tree --name-only HEAD v8.1.23`): exactly the 27 conflicted files listed in Context (`config_v8.go` is `internal/api/handlers/management/config_v8.go`), no difference.
 - **Post-merge failures**: (filled by Task 2)
 - **Panel contract differences**: (filled by Task 7)
 
