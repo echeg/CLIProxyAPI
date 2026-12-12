@@ -1,6 +1,10 @@
 package registry
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 // GetFirstAvailableModelMatching keeps the newest-first order of
 // GetFirstAvailableModel and skips the models without an available client of an
@@ -60,9 +64,9 @@ func TestGetFirstAvailableModelMatchingCountsAcceptedProvidersOnly(t *testing.T)
 	}
 }
 
-// A client that lists an alias several times (an alias pool) registers it once
-// per entry, so its cooldown or suspension removes all of its entries: "auto"
-// then skips the pooled alias for an older model with a healthy client.
+// A client that lists an alias several times (an alias pool) registers it once,
+// so its cooldown or suspension removes it: "auto" then skips the pooled alias
+// for an older model with a healthy client.
 func TestGetFirstAvailableModelMatchingSkipsUnavailableAliasPool(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("pool-client", "openai-compatibility", []*ModelInfo{
@@ -133,19 +137,19 @@ func TestGetFirstRegisteredModelMatching(t *testing.T) {
 	}
 }
 
-// The per-client entry counts follow re-registration and unregistration, so a
-// pool that shrinks to one entry, or a client that is gone, is not over-counted.
+// A client that lists an alias several times registers it once, through
+// re-registration and unregistration, so its cooldown subtracts exactly one.
 func TestGetModelCountMatchingFollowsReRegisteredAliasPool(t *testing.T) {
 	r := newTestModelRegistry()
 	pool := []*ModelInfo{{ID: "pooled-alias", Created: 300}, {ID: "pooled-alias", Created: 300}}
 	r.RegisterClient("pool-client", "openai-compatibility", pool)
 	r.RegisterClient("other-client", "openai-compatibility", []*ModelInfo{{ID: "pooled-alias", Created: 300}})
-	if count := r.GetModelCount("pooled-alias"); count != 3 {
-		t.Fatalf("GetModelCount(pooled-alias) = %d, want 3", count)
+	if count := r.GetModelCount("pooled-alias"); count != 2 {
+		t.Fatalf("GetModelCount(pooled-alias) = %d, want 2", count)
 	}
 	r.SetModelQuotaExceeded("pool-client", "pooled-alias")
 	if count := r.GetModelCount("pooled-alias"); count != 1 {
-		t.Fatalf("count with the two-entry pool cooling down = %d, want 1", count)
+		t.Fatalf("count with the pool cooling down = %d, want 1", count)
 	}
 
 	r.RegisterClient("pool-client", "openai-compatibility", pool[:1])
@@ -155,9 +159,6 @@ func TestGetModelCountMatchingFollowsReRegisteredAliasPool(t *testing.T) {
 	}
 
 	r.UnregisterClient("pool-client")
-	if _, ok := r.clientModelCounts["pool-client"]; ok {
-		t.Fatal("unregistered client keeps its entry counts")
-	}
 	if count := r.GetModelCount("pooled-alias"); count != 1 {
 		t.Fatalf("count after unregistering the pool = %d, want 1", count)
 	}
@@ -426,4 +427,167 @@ func TestFirstAvailableModelMatchingRoutesModelHiddenFromListing(t *testing.T) {
 	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, nil); err != nil || got != "older" {
 		t.Fatalf("unrouted with hidden-x suspended = %q, %v; want older", got, err)
 	}
+}
+
+func TestGetFirstAvailableModel_GeminiHandler(t *testing.T) {
+	t.Run("with models prefix and newest first", func(t *testing.T) {
+		r := newTestModelRegistry()
+		r.RegisterClient("client-1", "gemini", []*ModelInfo{
+			{
+				ID:      "gemini-2.5-pro",
+				Name:    "models/gemini-2.5-pro",
+				Created: 100,
+			},
+			{
+				ID:      "gemini-z-newest",
+				Name:    "models/gemini-z-newest",
+				Created: 200,
+			},
+		})
+
+		got, err := r.GetFirstAvailableModel("gemini")
+		if err != nil {
+			t.Fatalf("GetFirstAvailableModel(%q) unexpected error: %v", "gemini", err)
+		}
+		if got != "gemini-z-newest" {
+			t.Fatalf("GetFirstAvailableModel(%q) = %q, want %q", "gemini", got, "gemini-z-newest")
+		}
+
+		// When the newest model is quota-exceeded, fall back to the next available model.
+		r.SetModelQuotaExceeded("client-1", "gemini-z-newest")
+		gotFallback, errFallback := r.GetFirstAvailableModel("gemini")
+		if errFallback != nil {
+			t.Fatalf("GetFirstAvailableModel(%q) fallback unexpected error: %v", "gemini", errFallback)
+		}
+		if gotFallback != "gemini-2.5-pro" {
+			t.Fatalf("GetFirstAvailableModel(%q) fallback = %q, want %q", "gemini", gotFallback, "gemini-2.5-pro")
+		}
+	})
+
+	t.Run("without Name field", func(t *testing.T) {
+		r := newTestModelRegistry()
+		r.RegisterClient("client-1", "gemini", []*ModelInfo{
+			{
+				ID:      "gemini-2.5-flash",
+				Created: 100,
+			},
+		})
+
+		got, err := r.GetFirstAvailableModel("gemini")
+		if err != nil {
+			t.Fatalf("GetFirstAvailableModel(%q) unexpected error: %v", "gemini", err)
+		}
+		if got != "gemini-2.5-flash" {
+			t.Fatalf("GetFirstAvailableModel(%q) = %q, want %q", "gemini", got, "gemini-2.5-flash")
+		}
+	})
+
+	t.Run("all clients quota exceeded returns error", func(t *testing.T) {
+		r := newTestModelRegistry()
+		r.RegisterClient("client-1", "gemini", []*ModelInfo{
+			{
+				ID:   "gemini-2.5-pro",
+				Name: "models/gemini-2.5-pro",
+			},
+		})
+		r.SetModelQuotaExceeded("client-1", "gemini-2.5-pro")
+
+		_, err := r.GetFirstAvailableModel("gemini")
+		if err == nil {
+			t.Fatalf("expected error when all clients are quota-exceeded, got nil")
+		}
+		if !strings.Contains(err.Error(), "no available clients for any model in handler type: gemini") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestGetFirstAvailableModel_MixedCreatedStrictWeakOrdering(t *testing.T) {
+	t.Run("mixed created and missing created selects newest deterministically", func(t *testing.T) {
+		handlerTypes := []string{"", "openai", "claude", "gemini"}
+		for _, handlerType := range handlerTypes {
+			for iter := 0; iter < 50; iter++ {
+				r := newTestModelRegistry()
+				models := []*ModelInfo{
+					{ID: "model-old", Created: 100},
+					{ID: "model-mid", Created: 200},
+					{ID: "model-z-newest", Created: 300},
+				}
+				for i := 0; i < 15; i++ {
+					models = append(models, &ModelInfo{
+						ID:      fmt.Sprintf("model-no-created-%02d", i),
+						Created: 0,
+					})
+				}
+				r.RegisterClient("client-1", "openai", models)
+
+				got, err := r.GetFirstAvailableModel(handlerType)
+				if err != nil {
+					t.Fatalf("handlerType=%q iter=%d unexpected error: %v", handlerType, iter, err)
+				}
+				if got != "model-z-newest" {
+					t.Fatalf("handlerType=%q iter=%d got %q, want %q", handlerType, iter, got, "model-z-newest")
+				}
+			}
+		}
+	})
+
+	t.Run("equal created timestamps tie-break lexicographically by ID", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			r := newTestModelRegistry()
+			r.RegisterClient("client-1", "openai", []*ModelInfo{
+				{ID: "model-c", Created: 500},
+				{ID: "model-a", Created: 500},
+				{ID: "model-b", Created: 500},
+				{ID: "model-older", Created: 100},
+				{ID: "model-0-no-created", Created: 0},
+			})
+
+			got, err := r.GetFirstAvailableModel("openai")
+			if err != nil {
+				t.Fatalf("iter=%d unexpected error: %v", iter, err)
+			}
+			if got != "model-a" {
+				t.Fatalf("iter=%d got %q, want %q", iter, got, "model-a")
+			}
+		}
+	})
+
+	t.Run("negative and zero created timestamps preserve non-zero ordering", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			r := newTestModelRegistry()
+			r.RegisterClient("client-1", "openai", []*ModelInfo{
+				{ID: "model-a", Created: -2},
+				{ID: "model-z", Created: -1},
+				{ID: "model-0-unset", Created: 0},
+			})
+
+			got, err := r.GetFirstAvailableModel("")
+			if err != nil {
+				t.Fatalf("iter=%d unexpected error: %v", iter, err)
+			}
+			if got != "model-z" {
+				t.Fatalf("iter=%d got %q, want %q", iter, got, "model-z")
+			}
+		}
+	})
+
+	t.Run("all missing created timestamps tie-break lexicographically by ID", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			r := newTestModelRegistry()
+			r.RegisterClient("client-1", "openai", []*ModelInfo{
+				{ID: "model-c"},
+				{ID: "model-a"},
+				{ID: "model-b"},
+			})
+
+			got, err := r.GetFirstAvailableModel("")
+			if err != nil {
+				t.Fatalf("iter=%d unexpected error: %v", iter, err)
+			}
+			if got != "model-a" {
+				t.Fatalf("iter=%d got %q, want %q", iter, got, "model-a")
+			}
+		}
+	})
 }

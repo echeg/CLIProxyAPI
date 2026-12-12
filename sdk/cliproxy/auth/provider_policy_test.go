@@ -122,7 +122,7 @@ func TestProviderPolicyAllows(t *testing.T) {
 				t.Fatalf("providerPolicyAllows = %t, want %t", got, tc.want)
 			}
 			eligibility := authSelectionEligibilityForRequest(withRoutingProfile(context.Background(), tc.profile), cliproxyexecutor.Options{})
-			if got := eligibility.allows(providerPolicyAuth(tc.auth)); got != tc.want {
+			if got := eligibility.allows(providerPolicyAuth(tc.auth), ""); got != tc.want {
 				t.Fatalf("eligibility.allows = %t, want %t", got, tc.want)
 			}
 		})
@@ -154,7 +154,7 @@ func TestProviderPolicyEligibilityExemptions(t *testing.T) {
 				t.Fatalf("providerPolicy = %+v, want set=%t", eligibility.providerPolicy, tc.wantPolicy)
 			}
 			if tc.name == "pinned" || tc.name == "no profile" {
-				if !eligibility.allows(apiKey) {
+				if !eligibility.allows(apiKey, "") {
 					t.Fatal("exempt request filtered the API key")
 				}
 			}

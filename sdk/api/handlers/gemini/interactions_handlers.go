@@ -92,7 +92,7 @@ func buildInteractionsExecutionRequest(target interactionsRequestTarget, modelNa
 
 // Interactions handles POST /v1beta/interactions.
 func (h *GeminiAPIHandler) Interactions(c *gin.Context) {
-	rawJSON, errRead := c.GetRawData()
+	rawJSON, errRead := handlers.ReadRawRequestBody(c)
 	if errRead != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), handlers.ErrorResponse{Error: handlers.ErrorDetail{Message: errRead.Error(), Type: "invalid_request_error"}})
 		return
@@ -184,7 +184,7 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 				waiting = false
 			case <-keepAliveC:
 				commitSSE()
-				_, _ = c.Writer.Write([]byte(": keep-alive\n\n"))
+				_, _ = c.Writer.Write(geminiSSEKeepAliveFrame)
 				flusher.Flush()
 			}
 		}
@@ -259,6 +259,9 @@ func forwardInteractionsChunks(cliCtx context.Context, chunks <-chan handlers.Mo
 
 func (h *GeminiAPIHandler) forwardInteractionsStream(c *gin.Context, flusher http.Flusher, cancel func(error), data <-chan []byte, errs <-chan *interfaces.ErrorMessage) {
 	h.ForwardStream(c, flusher, cancel, data, errs, handlers.StreamForwardOptions{
+		WriteKeepAlive: func() {
+			_, _ = c.Writer.Write(geminiSSEKeepAliveFrame)
+		},
 		WriteChunk: func(chunk []byte) {
 			if len(chunk) == 0 {
 				return
