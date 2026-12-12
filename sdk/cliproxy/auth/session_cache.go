@@ -3,6 +3,7 @@ package auth
 import (
 	"container/list"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1539,6 +1540,28 @@ func sessionBindingCallerScope(scopes []string) string {
 		return ""
 	}
 	return scopes[0]
+}
+
+// sessionCallerScopes returns the unscoped scope "" followed by every distinct caller
+// scope that holds a live recorded binding for sessionID. Observers that receive no
+// caller (the plugin affinity lookup) use it to find caller-scoped bindings.
+// It does not refresh TTL or eviction order.
+func (c *SessionCache) sessionCallerScopes(sessionID string) []string {
+	scopes := []string{""}
+	if c == nil || sessionID == "" {
+		return scopes
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	for key := range c.sessionGroups[sessionID] {
+		entry, ok := c.groups[key]
+		if !ok || entry.binding.callerScope == "" || !now.Before(entry.expiresAt) || slices.Contains(scopes, entry.binding.callerScope) {
+			continue
+		}
+		scopes = append(scopes, entry.binding.callerScope)
+	}
+	return scopes
 }
 
 // latestSessionAuth observes the newest live selection on the requested real providers.

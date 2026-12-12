@@ -125,12 +125,12 @@
 - [x] run `go test ./sdk/cliproxy/auth/... ./test/...` and `go test -race ./sdk/cliproxy/auth/...`. No failures beyond the Baseline in these packages before Task 4. Commit as `fix: port routing profiles and selection pipeline onto upstream selection`.
 
 ### Task 4: Adopt upstream callerScope for session bindings
-- [ ] grep guard: no `sessionBindingScope`, `sessionBindingKey`, or hand-built `::key:` binding keys remain anywhere in non-test or test Go code
-- [ ] verify a key with its own profile still gets its own bindings, now via `callerScope`, and that the profile's `session-affinity: false` still skips binding reads and writes
-- [ ] verify `LookupAffinity` (used by the affinity observer in `conductor_selection.go`) finds a caller-scoped binding. If upstream misses it, pass the caller scope through and note the upstream gap in Technical Details.
-- [ ] write a new test: two client keys sending the same `prompt_cache_key` do not share a binding, and each key's profile `selection` still applies
-- [ ] write a test that `LookupAffinity` returns the binding created under a caller scope
-- [ ] run `go test ./sdk/cliproxy/auth/... ./test/...` and the race run. Must pass before Task 5. Commit as `fix: port per-key session scoping onto upstream callerScope`.
+- [x] grep guard: no `sessionBindingScope`, `sessionBindingKey`, or hand-built `::key:` binding keys remain anywhere in non-test or test Go code
+- [x] verify a key with its own profile still gets its own bindings, now via `callerScope`, and that the profile's `session-affinity: false` still skips binding reads and writes
+- [x] verify `LookupAffinity` (used by the affinity observer in `conductor_selection.go`) finds a caller-scoped binding. If upstream misses it, pass the caller scope through and note the upstream gap in Technical Details.
+- [x] write a new test: two client keys sending the same `prompt_cache_key` do not share a binding, and each key's profile `selection` still applies
+- [x] write a test that `LookupAffinity` returns the binding created under a caller scope
+- [x] run `go test ./sdk/cliproxy/auth/... ./test/...` and the race run. Must pass before Task 5. Commit as `fix: port per-key session scoping onto upstream callerScope`.
 
 ### Task 5: Port provider policy, disabled providers and fallback legs
 - [ ] verify `filterDisabledProviders` still runs first in `executeWithProviderFallback`, ahead of `providerFallbackFor`, and that direct selection entry points (`SelectAuthExcluding`, `SelectAuthByKind`, `SelectAuthWithCredentialPolicy`) still call `refuseDisabledSelection`. Add the gate to any new upstream execute or direct-selection entry point (Decisions, Fusion, Home dispatch).
@@ -221,6 +221,11 @@
   - reserves vs upstream rebind paths: bindings are validated by `getSelectorAvailableAuthsAcrossPriorities` (no reserve), so a soft or hard reserve never breaks a live binding; `rebindNeverForModel` refuses instead of rebinding. New test `TestSessionAffinityRebindOnModelsKeepsSoftReservedBinding`;
   - remaining failures in `./sdk/cliproxy/auth/...` and `./test/...` are exactly the six Task 5 entries under "Post-merge failures";
   - the race run exposed `TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure` as flaky; it also fails at the plain v8.1.23 tag (its goroutine could cancel before the post-bootstrap `execCtx.Err()` check). It and `TestIssue7720_CanceledStreamDoesNotRecordSuccess` now hand chunks over an unbuffered channel, so the cancellation always lands mid-stream (900 race runs green).
+- **Task 4 notes** (callerScope for session bindings):
+  - grep guard: no `sessionBindingScope`, `sessionBindingKey` or `::key:` in any Go file;
+  - per-key bindings now come from upstream `callerScope` (`CallerScopeMetadataKey`, set by the handlers from `userApiKey`); a sticky-off profile still reads and writes no binding, also when a live binding exists under the same caller scope. New tests in `sdk/cliproxy/auth/session_affinity_caller_scope_test.go`: `TestSessionAffinityPromptCacheKeyBindingsArePerCaller` (two keys, same `prompt_cache_key`, separate bindings, each key's `selection`/preference applies), `TestSessionAffinityStickyOffIgnoresCallerScopedBinding`;
+  - ⚠️ upstream gap, fixed here: `LookupAffinity` (plugin affinity observer, `Manager.LookupSessionAffinity` <- `internal/pluginhost/affinity_callbacks.go`) built only unscoped keys, so every binding made through a client key read as `unbound`. The plugin request carries no caller, so `LookupAffinity` now probes the unscoped key plus every caller scope holding a live binding for the session (`SessionCache.sessionCallerScopes`, read from the `sessionGroups` index, no TTL refresh). Two callers bound to different credentials report `ambiguous`. Test `TestLookupAffinityFindsCallerScopedBinding` fails without the fix;
+  - `go test ./sdk/cliproxy/auth/... ./test/...` and the race run: only the six Task 5 entries under "Post-merge failures" fail, no data race.
 - **Panel contract differences**: (filled by Task 7)
 
 ## Post-Completion

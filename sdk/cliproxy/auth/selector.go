@@ -3662,6 +3662,13 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 	}
 
 	candidates := sessionAffinityCandidateIDs(sessionID)
+	// The observer receives no caller, while bindings are stored per caller scope:
+	// probe the unscoped key and every caller scope bound to the session.
+	candidateScopes := make(map[string][]string, len(candidates))
+	for _, cand := range candidates {
+		bounded := cliproxysession.BoundSessionIdentity(cand)
+		candidateScopes[bounded] = s.cache.sessionCallerScopes(bounded)
+	}
 
 	foundAuths := make(map[string]struct{})
 	var latestFound bool
@@ -3669,10 +3676,12 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		agProviders := map[string]struct{}{"antigravity": {}}
 		for _, cand := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(cand)
-			if authID := s.cache.latestSessionAuth(bounded, agProviders); authID != "" {
-				latestFound = true
-				if authFilter == nil || authFilter(authID) {
-					foundAuths[authID] = struct{}{}
+			for _, scope := range candidateScopes[bounded] {
+				if authID := s.cache.latestSessionAuth(bounded, agProviders, scope); authID != "" {
+					latestFound = true
+					if authFilter == nil || authFilter(authID) {
+						foundAuths[authID] = struct{}{}
+					}
 				}
 			}
 		}
@@ -3681,9 +3690,11 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		for _, candProvider := range providers {
 			for _, cand := range candidates {
 				bounded := cliproxysession.BoundSessionIdentity(cand)
-				key := sessionAffinityCacheKey(candProvider, bounded, modelKey, "")
-				if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
-					foundAuths[authID] = struct{}{}
+				for _, scope := range candidateScopes[bounded] {
+					key := sessionAffinityCacheKey(candProvider, bounded, modelKey, scope)
+					if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
+						foundAuths[authID] = struct{}{}
+					}
 				}
 			}
 		}
