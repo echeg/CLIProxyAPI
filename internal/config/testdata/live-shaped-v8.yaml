@@ -1,0 +1,143 @@
+config-version: 8
+routing:
+    strategy: earliest-reset
+    session-affinity: true
+    session-affinity-ttl: 2h
+    preferred-accounts:
+        codex: null
+        claude: null
+    providers:
+        codex:
+            speed: fast
+            mode: subscription
+            api-credential: null
+            fallback:
+                target: "off"
+                mode: null
+                mappings: null
+            ignore-client-tier: false
+        claude:
+            mode: subscription
+            api-credential: mini-claude
+            fallback:
+                target: api
+                mode: auto
+                mappings:
+                    - from: claude-opus-4-7
+                      to: claude-opus-4-7
+                    - from: claude-sonnet-4-6
+                      to: claude-sonnet-4-6
+                    - from: claude-haiku-4-5
+                      to: claude-haiku-4-5
+    selection:
+        primary: reserves
+        tiebreak: round-robin
+    key-profiles:
+        sk-profile-client-key:
+            session-affinity: true
+            selection:
+                primary: reserves
+                tiebreak: earliest-reset
+            providers:
+                claude:
+                    mode: subscription
+                    fallback:
+                        target: "off"
+                        mode: auto
+                        mappings:
+                            - from: claude-opus-4-7
+                              to: claude-opus-4-7
+                            - from: claude-sonnet-4-6
+                              to: claude-sonnet-4-6
+                            - from: claude-haiku-4-5
+                              to: claude-haiku-4-5
+                    disabled: true
+                    api-credential: null
+                codex:
+                    mode: subscription
+                    fallback:
+                        target: "off"
+                        mode: null
+                        mappings: null
+                    speed: fast
+                    api-credential: null
+                    ignore-client-tier: false
+            preferred-accounts:
+                claude: null
+                codex: null
+    cooldown:
+        disable-cooling: false
+    retry:
+        request-retry: 0
+oauth:
+    providers:
+        codex: {}
+        aistudio:
+            ws-auth: true
+    auth-dir: /tmp/cpa-test-auths
+    model-alias:
+        claude:
+            - name: claude-opus-4-7
+              alias: opus
+              fork: true
+access:
+    api-keys:
+        - sk-profile-client-key
+        - sk-shared-client-key
+server:
+    host: 127.0.0.1
+    port: 8317
+    discovery:
+        enabled: false
+        service-type: _ai-gateway._tcp
+        subtypes:
+            - openai
+            - claude
+credentials:
+    concurrency:
+        cpa-heartbeat-timeout: 30s
+        busy-retry-min: 1s
+        busy-retry-max: 5s
+        max-limit: 1000000
+        cpa-cancel-bound: 5s
+        reclaim-grace: 5s
+        cleanup-interval: 5s
+        release-flush-interval: 250ms
+        release-max-backoff: 2s
+    in-flight:
+        snapshot-interval: 5s
+        stale-after: 30s
+        max-part-bytes: 262144
+        max-part-count: 64
+        max-revision-bytes: 16777216
+        max-aggregate-groups: 100000
+        max-details: 10000
+        max-string-bytes: 256
+        staging-retention: 1m
+management:
+    allow-remote: false
+    secret-key: $2a$10$abcdefghijklmnopqrstuuJ6s1yq0rqZ9gC6m0Y7lJzQwQ0nW8E1a
+    disable-control-panel: false
+    disable-auto-update-panel: true
+observability:
+    logs:
+        logging-to-file: true
+        logs-max-total-size-mb: 512
+    usage:
+        usage-statistics-enabled: true
+        redis-usage-queue-retention-seconds: 60
+api-keys:
+    claude:
+        - name: mini-claude
+          base-url: http://mac-mini.invalid:8317
+          keys:
+            - api-key: sk-fake-claude-api-key
+              cloak:
+                mode: never
+    codex:
+        - name: mini-codex
+          base-url: http://mac-mini.invalid:8317
+          keys:
+            - api-key: sk-fake-codex-api-key
+
+# oauth.providers.codex.fast-mode: true

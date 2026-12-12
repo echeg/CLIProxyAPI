@@ -141,11 +141,12 @@
 - [x] run `go test ./sdk/... ./internal/registry/... ./test/...`. Must pass before Task 6. Commit as `fix: port provider policy and fallback onto upstream routing`.
 
 ### Task 6: Config and management API compatibility
-- [ ] verify the v8 config document keeps the fork keys (`routing.key-profiles`, `routing.providers.*` with `mode`, `disabled`, `api-credential`, `fallback`, `speed`, `ignore-client-tier`; `routing.selection`; `routing.preferred-accounts`; quota reserve fields) alongside upstream's new keys
-- [ ] verify a config write marshals neither `google-ultra` nor `meta` when the source file lacks them. If one appears, make the v8 writer omit empty sections, so a write from the panel does not lock out a rollback to the previous binary (strict `KnownFields(true)`).
-- [ ] verify config write ETag behavior (fork feature `20261119-config-write-etag-and-legacy-fallback`) survived the `config_basic.go`/`config_v8.go` merge
-- [ ] write/update tests: round-trip of a fixture shaped like the live config (no secrets) through load → write produces identical YAML; ETag returned on write matches written bytes; management v8 tests for routing profiles and providers
-- [ ] run `go test ./internal/config/... ./internal/api/...`. Must pass before Task 7. Commit as `fix: keep v8 config writes rollback-safe after upstream merge` if code changed.
+- [x] verify the v8 config document keeps the fork keys (`routing.key-profiles`, `routing.providers.*` with `mode`, `disabled`, `api-credential`, `fallback`, `speed`, `ignore-client-tier`; `routing.selection`; `routing.preferred-accounts`; quota reserve fields) alongside upstream's new keys
+- [x] verify a config write marshals neither `google-ultra` nor `meta` when the source file lacks them. If one appears, make the v8 writer omit empty sections, so a write from the panel does not lock out a rollback to the previous binary (strict `KnownFields(true)`).
+- [x] verify config write ETag behavior (fork feature `20261119-config-write-etag-and-legacy-fallback`) survived the `config_basic.go`/`config_v8.go` merge
+- [x] write/update tests: round-trip of a fixture shaped like the live config (no secrets) through load → write produces identical YAML; ETag returned on write matches written bytes; management v8 tests for routing profiles and providers
+- [x] run `go test ./internal/config/... ./internal/api/...`. Must pass before Task 7. Commit as `fix: keep v8 config writes rollback-safe after upstream merge` if code changed.
+- [x] ➕ clear the two Task 6 registry entries under "Post-merge failures" (see Task 6 notes)
 
 ### Task 7: Isolated smoke run against a copy of the live config
 - [ ] secret handling, mandatory for every step:
@@ -156,6 +157,7 @@
   - put all smoke files outside the repository worktree.
 - [ ] build the merged binary to a `mktemp -d` dir. Copy the live `config.yaml` there and in the copy set `server.port` to a free port (e.g. 18417), `oauth.auth-dir` to a new empty temp dir, and logs to the temp dir. Start the binary with cwd set to the temp dir. Confirm it loads without errors. Its startup warnings must equal the live ones (today only the `routing.providers.claude.fallback: mode and mappings are ignored` warning).
 - [ ] management round trip on the smoke instance, authenticating with the plaintext key from `management-key.txt`: GET `/v8/management/config`, PUT the same content with its ETag. The config copy's sha256 must be unchanged.
+  - ⚠️ from Task 6: the first start rewrites the config copy (upstream persists `server.server-id` and re-encodes with 2-space indentation), so take the reference sha256 after startup, not from the original copy. Confirm the startup rewrite adds only `server.server-id`.
 - [ ] live requests through the smoke instance, using client keys from the copy:
   - a Claude model on the shared profile must be served via the Mac mini API-key fallback, with `Routing claude request to API key fallback` in the smoke log;
   - a Claude request with the profile key (Claude `disabled`) must get a 403 `provider_disabled`;
@@ -239,6 +241,15 @@
     - a kind-agnostic pool or single-credential fixture gets `auth_kind: oauth` (as the fork's `newIssue7521Auth` does): `conductor_pool_cooldown_test.go` (4 tests), Claude `code_handlers_pool_cooldown_test.go`/`code_handlers_request_encoding_test.go`, OpenAI `openai_images_per_credential_issue5874_test.go`, `openai_responses_websocket_overload_test.go`, `openai_responses_steering_integration_test.go` (the compaction plugin test), and `test/codex_billing_failover_test.go` plus `test/codex_quota_failover_test.go`. In the fork a Codex API key never shares a pool with a subscription, and Subscription Sharing limits hit only subscriptions;
     - `TestCodexPerCredentialDisableImageGeneration_ConfigOnlyFailoverDoesNotCooldown` keeps API keys, because the config-only override applies only to API-key credentials. Mode api admits one `api-credential`, so the two-key failover cannot happen in the fork. The first half now runs with `api-credential` on the enabled key: the disabled key is never hit nor cooled. The all-disabled half runs with `api-credential` on the disabled key and still returns 404 without cooldown;
   - `go test ./sdk/... ./internal/registry/... ./test/... ./internal/runtime/executor/...`: only the two Task 6 registry catalog tests fail; `go test -race ./sdk/cliproxy/auth/...`: ok, no data race.
+- **Task 6 notes** (config and management compatibility):
+  - fork keys: the merged loader still reads `routing.key-profiles`, `routing.providers.*` (`mode`, `disabled`, `api-credential`, `fallback`, `speed`, `ignore-client-tier`), `routing.selection` and `routing.preferred-accounts` next to upstream's new keys. Quota reserves are not config keys: they live on credential files (`quota_reserve`), and their management tests pass;
+  - `google-ultra`/`meta`: `Config` marshals both without `omitempty`, but the save merge does not add their zero-valued nodes. No write path adds them: startup, `SaveConfigPreserveComments` (used by single-field management endpoints), whole-document PUT, PATCH. No writer change was needed;
+  - ⚠️ first start rewrites the config: upstream `LoadConfig` persists a stable `server.server-id` (`renderStartupConfig`) and its encoder writes 2-space indentation, so the live 4-space file is re-indented once and its sha256 changes on the first start of the merged binary. Later starts leave it alone. The pre-merge binary loads the rewritten file (checked against `main` in a scratch worktree), so rollback stays possible, but the runbook's rule "restore the backed-up `config.yaml` whenever its sha changed" will always apply;
+  - `SaveConfigPreserveComments` normalizes a live-shaped file (drops explicit nulls and the key profile's default `ignore-client-tier: false`, reorders `access`/`api-keys`). `main` does the same; values are kept and a second save is a fixed point. The panel's whole-document GET→PUT with ETag is byte-identical;
+  - ETag: survived the merge on upstream's CAS write (`WriteConfigFileCAS`); GET and every write return the sha256 of the on-disk bytes, a stale `If-Match` gets 412 (`TestConfigV8ETagIfMatch`);
+  - new tests: `internal/config/live_shape_roundtrip_test.go` over the fixture `internal/config/testdata/live-shaped-v8.yaml` (fork keys load, startup adds only `server-id` and is idempotent, an unchanged save keeps every value and reaches a fixed point, an edit save adds no upstream-only root), and `internal/api/handlers/management/config_v8_live_shape_test.go` (whole-document round trip is byte-identical and its ETag matches the written bytes; GET of `routing/providers` and a key-profile flag; a key-profile provider PATCH keeps shared providers, adds no upstream-only root, and shows in `routing/profiles`);
+  - registry: `TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55` failed because upstream's Astra catalog regeneration (`ffe3be244`) re-added `audio` to `gpt-5.5`, which upstream had removed in `5fec95cf4` (#8036). The `audio` entry was removed again. The served Codex catalog filters modalities to text/image anyway. `TestCodexClientModelSupportsServiceTier` read the embedded catalog's tiers, which AGENTS.md forbids for tier tests; it now loads its own fixture catalog. Production behavior is unchanged: tiers come from the remote-refreshed catalog. Note that the embedded catalog now lists `priority` for `gpt-5.5`, so `speed: fast` applies to it when the remote catalog says the same;
+  - `go test ./...`: no failures.
 - **Panel contract differences**: (filled by Task 7)
 
 ## Post-Completion
@@ -268,6 +279,7 @@
 
 **Rollback is asymmetric**:
 - config decoding is strict (`KnownFields(true)`), so restore the backed-up `config.yaml` together with the binary whenever its sha changed since deploy;
+- the first start of the merged binary always changes the sha (it persists `server.server-id` and re-indents the file), so a rollback always restores the backed-up `config.yaml`. The old binary does accept the rewritten file, but restoring it also drops panel edits made after deploy;
 - freeze config edits in the panel for the 24-hour observation window, because a rollback would discard them.
 
 **Follow-ups outside this repo**:
