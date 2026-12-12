@@ -255,6 +255,7 @@ func TestResponsesWebsocketUpstream502OverloadExposesErrorRetryAfterAndCloseFram
 				Provider: "codex",
 				Status:   coreauth.StatusActive,
 				Attributes: map[string]string{
+					"auth_kind":  "oauth",
 					"api_key":    "key-issue8663",
 					"base_url":   upstream.URL,
 					"websockets": "true",
@@ -412,6 +413,7 @@ func TestResponsesWebsocketOverloadFailoverWithHealthyAlternative(t *testing.T) 
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"base_url":   upstream.URL,
 				"websockets": "true",
@@ -565,6 +567,7 @@ func TestResponsesWebsocketPinnedSingleCredentialContinuationOverload(t *testing
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
+			"auth_kind":  "oauth",
 			"api_key":    "key-pin-single",
 			"base_url":   upstream.URL,
 			"websockets": "true",
@@ -751,6 +754,7 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
+			"auth_kind":  "oauth",
 			"api_key":    "key-race",
 			"websockets": "true",
 		},
@@ -1059,6 +1063,7 @@ func TestResponsesWebsocketMidStreamOverloadSuppressesRetryAfterWithHealthyAlter
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"base_url":   upstream.URL,
 				"websockets": "true",
@@ -1212,6 +1217,7 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadReplays1012Instead
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"websockets": "true",
 			},
@@ -1332,6 +1338,7 @@ func TestResponsesWebsocketAllCoolingOverloadAuthUnavailableExposesOverloadAnd10
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"websockets": "true",
 			},
@@ -1457,6 +1464,7 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"websockets": "true",
 			},
@@ -1612,6 +1620,7 @@ func TestResponsesWebsocketAllCoolingOverloadDoesNotLeakPriorCallerErrorObject(t
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
+			"auth_kind":  "oauth",
 			"api_key":    "key-a",
 			"base_url":   upstream.URL,
 			"websockets": "true",
@@ -1796,6 +1805,7 @@ func TestResponsesWebsocketDisconnectReconcilesRetryAfterUsingResolvedModelRoute
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
+				"auth_kind":  "oauth",
 				"api_key":    spec.key,
 				"websockets": "true",
 			},
@@ -1946,6 +1956,7 @@ func TestResponsesWebsocketDisconnectUsesPostBeforeAuthInterceptorHeadersForPool
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
+			"auth_kind":  "oauth",
 			"api_key":    "key-a",
 			"websockets": "true",
 		},

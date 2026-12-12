@@ -478,13 +478,13 @@ func TestExecuteStreamOverload502CarriesEarliestPoolRecovery(t *testing.T) {
 				ID:         "8789-pool-cooling-" + mode,
 				Provider:   "codex",
 				Status:     StatusActive,
-				Attributes: map[string]string{"api_key": "key-cooling"},
+				Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-cooling"},
 			}
 			activeAuth := &Auth{
 				ID:         "8789-pool-active-" + mode,
 				Provider:   "codex",
 				Status:     StatusActive,
-				Attributes: map[string]string{"api_key": "key-active"},
+				Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-active"},
 			}
 
 			exec := &customStreamMockExecutor{
@@ -555,13 +555,13 @@ func TestExecuteStreamMidStreamOverload502ReconcilesPoolRetryAfter(t *testing.T)
 			ID:         "8789-mid-a",
 			Provider:   "codex",
 			Status:     StatusActive,
-			Attributes: map[string]string{"api_key": "key-a"},
+			Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-a"},
 		}
 		authB := &Auth{
 			ID:         "8789-mid-b",
 			Provider:   "codex",
 			Status:     StatusActive,
-			Attributes: map[string]string{"api_key": "key-b"},
+			Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-b"},
 		}
 		exec := &customStreamMockExecutor{
 			identifier: "codex",
@@ -603,13 +603,13 @@ func TestExecuteStreamMidStreamOverload502ReconcilesPoolRetryAfter(t *testing.T)
 			ID:         "8789-mid-all-a",
 			Provider:   "codex",
 			Status:     StatusActive,
-			Attributes: map[string]string{"api_key": "key-a"},
+			Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-a"},
 		}
 		authB := &Auth{
 			ID:         "8789-mid-all-b",
 			Provider:   "codex",
 			Status:     StatusActive,
-			Attributes: map[string]string{"api_key": "key-b"},
+			Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-b"},
 		}
 		exec := &customStreamMockExecutor{
 			identifier: "codex",
@@ -675,13 +675,13 @@ func TestExecuteStreamOverload502SuppressesRetryAfterWhenHealthyAlternativeUntri
 					ID:         "8789-untried-a-" + coolingLabel + "-" + mode,
 					Provider:   "codex",
 					Status:     StatusActive,
-					Attributes: map[string]string{"api_key": "key-a"},
+					Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-a"},
 				}
 				authB := &Auth{
 					ID:         "8789-untried-b-" + coolingLabel + "-" + mode,
 					Provider:   "codex",
 					Status:     StatusActive,
-					Attributes: map[string]string{"api_key": "key-b"},
+					Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-b"},
 				}
 
 				exec := &customStreamMockExecutor{
@@ -748,13 +748,13 @@ func TestExecuteStreamMidStreamOverload502ChecksAllRoutedProviders(t *testing.T)
 		ID:         "8789-multi-prov-codex",
 		Provider:   "codex",
 		Status:     StatusActive,
-		Attributes: map[string]string{"api_key": "key-codex"},
+		Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-codex"},
 	}
 	altAuth := &Auth{
 		ID:         "8789-multi-prov-alt",
 		Provider:   "openai-compatibility",
 		Status:     StatusActive,
-		Attributes: map[string]string{"api_key": "key-alt"},
+		Attributes: map[string]string{"auth_kind": "oauth", "api_key": "key-alt"},
 	}
 
 	codexExec := &customStreamMockExecutor{

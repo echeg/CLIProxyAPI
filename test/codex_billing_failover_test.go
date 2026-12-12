@@ -188,10 +188,16 @@ func TestCodexResponsesBillingErrorFailsOverFromAPIKeyToOAuth(t *testing.T) {
 				ID:       paidID,
 				Provider: "codex",
 				Status:   cliproxyauth.StatusActive,
+				// The fork's routing policy never pools a Codex API key with
+				// subscriptions (mode subscription drops API keys, mode api drops
+				// OAuth), so the paid credential is classified as OAuth to keep
+				// the billing-error failover between two pooled credentials covered.
+				// The billing classification itself does not depend on the kind.
 				Attributes: map[string]string{
-					"priority": "10",
-					"base_url": paidServer.URL,
-					"api_key":  "sk-test-paid",
+					"priority":  "10",
+					"base_url":  paidServer.URL,
+					"api_key":   "sk-test-paid",
+					"auth_kind": "oauth",
 				},
 				Metadata: map[string]any{
 					"disable_cooling": false,

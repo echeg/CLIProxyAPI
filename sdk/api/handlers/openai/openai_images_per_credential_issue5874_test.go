@@ -92,8 +92,9 @@ func TestImagesEndpoints_GlobalDisableAllWithCodexCredentialOverride(t *testing.
 				Provider: "codex",
 				Status:   coreauth.StatusActive,
 				Attributes: map[string]string{
-					coreauth.AttributeAPIKey: "sk-inherit",
-					"priority":               "10",
+					coreauth.AttributeAPIKey:   "sk-inherit",
+					coreauth.AttributeAuthKind: coreauth.AuthKindOAuth,
+					"priority":                 "10",
 				},
 			}
 			overrideAuth := &coreauth.Auth{
@@ -102,6 +103,7 @@ func TestImagesEndpoints_GlobalDisableAllWithCodexCredentialOverride(t *testing.
 				Status:   coreauth.StatusActive,
 				Attributes: map[string]string{
 					coreauth.AttributeAPIKey:                      "sk-override",
+					coreauth.AttributeAuthKind:                    coreauth.AuthKindOAuth,
 					coreauth.AttributeCodexDisableImageGeneration: overrideMode,
 					"priority": "1",
 				},
@@ -191,6 +193,7 @@ func TestImagesEndpoints_GlobalDisableAllWithCodexCredentialOverride(t *testing.
 			Disabled: true,
 			Attributes: map[string]string{
 				coreauth.AttributeAPIKey:                      "sk-disabled-override",
+				coreauth.AttributeAuthKind:                    coreauth.AuthKindOAuth,
 				coreauth.AttributeCodexDisableImageGeneration: "false",
 			},
 		}
@@ -231,6 +234,7 @@ func TestImagesEndpoints_PerCredentialDisableAllSkipsWithoutCooldown(t *testing.
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
 				coreauth.AttributeAPIKey:                      "sk-disabled",
+				coreauth.AttributeAuthKind:                    coreauth.AuthKindOAuth,
 				coreauth.AttributeCodexDisableImageGeneration: "true",
 				"priority": "10",
 			},
@@ -240,8 +244,9 @@ func TestImagesEndpoints_PerCredentialDisableAllSkipsWithoutCooldown(t *testing.
 			Provider: "codex",
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
-				coreauth.AttributeAPIKey: "sk-enabled",
-				"priority":               "1",
+				coreauth.AttributeAPIKey:   "sk-enabled",
+				coreauth.AttributeAuthKind: coreauth.AuthKindOAuth,
+				"priority":                 "1",
 			},
 		}
 		models := []*registry.ModelInfo{
@@ -305,6 +310,7 @@ func TestImagesEndpoints_PerCredentialDisableAllSkipsWithoutCooldown(t *testing.
 			Status:   coreauth.StatusActive,
 			Attributes: map[string]string{
 				coreauth.AttributeAPIKey:                      "sk-only-disabled",
+				coreauth.AttributeAuthKind:                    coreauth.AuthKindOAuth,
 				coreauth.AttributeCodexDisableImageGeneration: "true",
 			},
 		}

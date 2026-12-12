@@ -600,7 +600,7 @@ func TestResponsesWebsocketCompactionPluginNestedSameAuthKeepsSocketOpen(t *test
 				ID:         authID,
 				Provider:   "codex",
 				Status:     coreauth.StatusActive,
-				Attributes: map[string]string{"api_key": "test-compat-key", "base_url": upstream.URL, "websockets": "true"},
+				Attributes: map[string]string{"auth_kind": "oauth", "api_key": "test-compat-key", "base_url": upstream.URL, "websockets": "true"},
 			}); errReg != nil {
 				t.Fatal(errReg)
 			}

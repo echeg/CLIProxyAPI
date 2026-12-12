@@ -3992,8 +3992,12 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 // Retry-After is suppressed so the client can retry immediately instead of
 // stalling on a single-account backoff. When all sibling credentials are blocked
 // with timed recovery, Retry-After is clamped to the pool's earliest recovery
-// deadline.
+// deadline. The pool follows the request's routing profile, resolved here when
+// ctx carries none, so a credential its provider policy excludes never counts.
 func (m *Manager) AnnotateMidStreamOverloadRetryAfter(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error) error {
+	if m != nil && !m.HomeEnabled() {
+		ctx = m.ensureRoutingProfile(ctx)
+	}
 	return m.annotateMidStreamOverloadRetryAfterAt(ctx, providers, model, opts, failedAuthID, err, time.Now())
 }
 

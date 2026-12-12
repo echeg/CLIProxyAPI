@@ -536,6 +536,12 @@ func TestCodexPerCredentialDisableImageGeneration_ConfigOnlyFailoverDoesNotCoold
 			"priority":                   "1",
 		},
 	}
+	// The fork selects Codex API keys only under routing mode api, which admits
+	// a single api-credential, so two config keys never share a pool and the
+	// failover cannot happen. The policy keeps the disabled key out instead; it
+	// must still never be hit or cooled. The 404 below covers the key alone.
+	cfg = withAPIModeRouting(cfg, enabledAuth)
+	manager.SetConfig(cfg)
 	if _, errReg := manager.Register(context.Background(), disabledAuth); errReg != nil {
 		t.Fatalf("register disabledAuth: %v", errReg)
 	}
@@ -608,6 +614,7 @@ func TestCodexPerCredentialDisableImageGeneration_ConfigOnlyFailoverDoesNotCoold
 			"base_url":                   server.URL,
 		},
 	}
+	allDisabledMgr.SetConfig(withAPIModeRouting(nil, onlyDisabled))
 	if _, errReg := allDisabledMgr.Register(context.Background(), onlyDisabled); errReg != nil {
 		t.Fatalf("register onlyDisabled: %v", errReg)
 	}

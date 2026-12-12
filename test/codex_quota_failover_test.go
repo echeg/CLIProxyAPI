@@ -356,7 +356,9 @@ func TestCodexSubscriptionSharingUsageLimitCoolsAccountAcrossModels(t *testing.T
 				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 				if _, errRegister := manager.Register(context.Background(), &cliproxyauth.Auth{
 					ID: id, Provider: "codex", Status: cliproxyauth.StatusActive,
-					Attributes: map[string]string{"priority": fmt.Sprint(4 - i), "base_url": server.URL, "api_key": key},
+					// Subscription Sharing limits only hit ChatGPT subscriptions, and the
+					// fork routes Codex API keys only under mode api, so these are OAuth.
+					Attributes: map[string]string{"priority": fmt.Sprint(4 - i), "base_url": server.URL, "api_key": key, "auth_kind": "oauth"},
 					Metadata:   map[string]any{"disable_cooling": false},
 				}); errRegister != nil {
 					t.Fatal(errRegister)
