@@ -178,9 +178,9 @@
 - [x] re-run the Task 4 grep guard
 
 ### Task 9: [Final] Update documentation
-- [ ] update the `sdk/cliproxy/auth/` paragraph in `AGENTS.md`: session bindings are scoped by upstream `callerScope`, the fork-specific scope is gone, and new execute/selection entry points from upstream that needed the disabled-provider gate are listed. Keep upstream's own `AGENTS.md` change.
-- [ ] update `docs/management-api-v8.md` if any management response changed shape
-- [ ] for each adjacent problem found but not fixed (e.g. an upstream `LookupAffinity` gap that was worked around), add an entry under `docs/backlog/` and commit it as `docs: add backlog entry`
+- [x] update the `sdk/cliproxy/auth/` paragraph in `AGENTS.md`: session bindings are scoped by upstream `callerScope`, the fork-specific scope is gone, and new execute/selection entry points from upstream that needed the disabled-provider gate are listed. Keep upstream's own `AGENTS.md` change.
+- [x] update `docs/management-api-v8.md` if any management response changed shape
+- [x] for each adjacent problem found but not fixed (e.g. an upstream `LookupAffinity` gap that was worked around), add an entry under `docs/backlog/` and commit it as `docs: add backlog entry`
 
 ## Technical Details
 - **Merge mechanics**: merge the tag, not `upstream/main`, so the result matches a published release. The merge commit message follows the fork convention: `merge upstream router-for-me/CLIProxyAPI v8.1.23 (60c4f9a7)`.
@@ -267,6 +267,10 @@
   - `go test ./...`: exit 0, 114 packages `ok` (fresh `-count=1` run as well as the cached one), no failure, so nothing beyond the Baseline. `go test -race ./sdk/cliproxy/auth/...`: `ok` (84s), no data race;
   - `gofmt -l .` empty, `go vet ./...` clean, compile check clean;
   - grep guard: no `sessionBindingScope`, `sessionBindingKey` or `::key:` in any Go file.
+- **Task 9 notes** (documentation):
+  - `AGENTS.md`: the `sdk/cliproxy/auth/` paragraph now says bindings are scoped by upstream `callerScope` (no fork scope), how `LookupAffinity` probes caller scopes, and which upstream paths the disabled-provider gate covers (Decisions, lazy Antigravity picks, Home exemption, `AnnotateMidStreamOverloadRetryAfter`). The stale `clientModelCounts` alias-pool clause was replaced by upstream's per-client dedup. Upstream's own `AGENTS.md` change (catalog fetch timeout exception) is kept;
+  - `docs/management-api-v8.md`: no management response changed shape (Task 7 diff). Its behavior text was stale: "Keys on the shared profile share bindings" is now per client key, and the upstream `DELETE /routing/session-affinity` notes now say a session release covers every caller scope and `active: false` means affinity is off for every profile;
+  - backlog: `routing-provider-warnings-logged-per-parse.md` added (the duplicated fallback warning from Task 7). `model-listing-counts-alias-pool-entries.md` was removed, since upstream's per-client registration dedup (`cd81979d0`) resolves it. The `LookupAffinity` gap was fixed in Task 4, not worked around, so it has no entry.
 
 ## Post-Completion
 *Manual, user-driven. Not executed by loopai.*

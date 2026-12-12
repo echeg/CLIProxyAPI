@@ -729,10 +729,11 @@ another key binds sessions. Turning affinity on or off for every profile at once
 for example when the last sticky key profile switches off, rebuilds the selector
 and drops every existing binding. Edits that keep some profile sticky keep the
 bindings. A cold selection for a sticky key runs the full pipeline, including the
-key's preferred account. Bindings of a key with its own profile are kept apart
-from every other key, so a session identity that two clients happen to share,
-such as a fixed `prompt_cache_key`, binds separately for each of them. Keys on
-the shared profile share bindings as before.
+key's preferred account. Bindings are kept apart per client key, whether the
+key has its own profile or uses the shared one, so a session identity that two
+clients happen to share, such as a fixed `prompt_cache_key`, binds separately
+for each of them. One session that arrives through two different client keys
+therefore gets two bindings, which may point at different credentials.
 
 #### Reading profiles
 
@@ -1353,9 +1354,11 @@ Parameter rules and response semantics:
 - In credential mode, an unknown credential returns `404 Not Found`.
 - Releasing a session (or credential) with no active bindings is idempotent and
   returns `200 OK` with `"removed": 0`.
-- When `routing.session-affinity` is disabled, the endpoint returns `200 OK`
-  with `"active": false` and `"removed": 0` (credential lookup still validates
-  that the target exists).
+- Releasing a session removes its bindings for every client key that bound it.
+- When session affinity is off for every profile (the shared
+  `routing.session-affinity` and every key profile's `session-affinity`), the
+  endpoint returns `200 OK` with `"active": false` and `"removed": 0`
+  (credential lookup still validates that the target exists).
 - Requests already in flight are unaffected and cannot restore a released
   binding; subsequent requests for released sessions re-select under current
   priorities.
