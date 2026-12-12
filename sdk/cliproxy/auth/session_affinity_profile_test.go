@@ -532,3 +532,63 @@ func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 		t.Fatal("caller-scoped binding was also stored without a caller scope")
 	}
 }
+
+// Upstream's per-model rebind-on-models meets the fork's soft quota reserve on a
+// bound session. A soft reserve never moves a live binding, for a rebind-never model
+// or any other. When the bound credential cools down, a rebind-never model refuses
+// the request and keeps the binding, while an unlisted model rebinds to the
+// pipeline's choice, which the soft reserve steers away from the reserved credential.
+func TestSessionAffinityRebindOnModelsKeepsSoftReservedBinding(t *testing.T) {
+	const (
+		pinnedModel = "rebind-never-model"
+		freeModel   = "rebind-any-model"
+	)
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: NewPipelineSelector(func() internalconfig.SelectionConfig {
+			return internalconfig.SelectionConfig{Primary: internalconfig.SelectionReserves, Tiebreak: internalconfig.SelectionRoundRobin}
+		}),
+		TTL:            time.Hour,
+		RebindOnModels: []string{pinnedModel},
+	})
+	t.Cleanup(selector.Stop)
+
+	observedAt := time.Now().Add(-time.Minute)
+	soft := reserveSpecAuth("a-soft", reserveSpec{mode: QuotaReserveModeSoft, used: 10}, observedAt)
+	free := reserveSpecAuth("b-free", reserveSpec{}, observedAt)
+	auths := []*Auth{soft, free}
+	ctx := stickyProfileContext("key-rebind", true)
+	pick := func(model, session string) (*Auth, error) {
+		return selector.Pick(ctx, "codex", model, stickyProfileOptions("explicit", session), auths)
+	}
+	expect := func(model, session, want string) {
+		t.Helper()
+		got, errPick := pick(model, session)
+		if errPick != nil || got == nil || got.ID != want {
+			t.Fatalf("Pick(%s, %s) = %v, %v; want %s", model, session, got, errPick, want)
+		}
+	}
+
+	for _, model := range []string{pinnedModel, freeModel} {
+		expect(model, "bound", soft.ID)
+	}
+
+	// The soft reserve becomes active: bound sessions stay, new sessions avoid it.
+	soft.Quota = reserveQuota(time.Now().Add(-time.Second), 90, time.Hour)
+	for _, model := range []string{pinnedModel, freeModel} {
+		expect(model, "bound", soft.ID)
+		expect(model, "fresh-"+model, free.ID)
+	}
+
+	// The bound credential cools down.
+	coolReserveAuth(soft, time.Now().Add(10*time.Minute))
+	if got, errPick := pick(pinnedModel, "bound"); errPick == nil {
+		t.Fatalf("rebind-never Pick() = %v, want the bound credential's error instead of a failover", got)
+	}
+	expect(freeModel, "bound", free.ID)
+
+	// After the cooldown the rebind-never session returns to its binding despite the
+	// active soft reserve, while the unlisted model stays on its new binding.
+	soft.Quota = reserveQuota(time.Now().Add(-time.Second), 90, time.Hour)
+	expect(pinnedModel, "bound", soft.ID)
+	expect(freeModel, "bound", free.ID)
+}

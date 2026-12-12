@@ -140,11 +140,13 @@ func (*issue7720MidStreamCancelExecutor) Execute(context.Context, *Auth, cliprox
 }
 
 func (e *issue7720MidStreamCancelExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	chunks := make(chan cliproxyexecutor.StreamChunk, 3)
-	// Send a valid payload first so readStreamBootstrap succeeds and wrapStreamResult is entered
-	chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
-	// Cancel context after bootstrap succeeds, then emit a plain cancellation error mid-stream
+	// The channel is unbuffered: the bootstrap receives the first payload, and only the
+	// stream forwarder entered after the bootstrap's context check receives the second,
+	// so the cancellation always lands mid-stream.
+	chunks := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
+		chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
+		chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.in_progress"}`)}
 		e.cancel()
 		chunks <- cliproxyexecutor.StreamChunk{Err: context.Canceled}
 		close(chunks)
@@ -214,11 +216,13 @@ func (*issue7720CanceledSuccessExecutor) Execute(context.Context, *Auth, cliprox
 }
 
 func (e *issue7720CanceledSuccessExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	chunks := make(chan cliproxyexecutor.StreamChunk, 2)
-	// Send a valid payload first so readStreamBootstrap succeeds and wrapStreamResult is entered
-	chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
-	// Cancel context after bootstrap succeeds, then close channel cleanly mid-stream
+	// The channel is unbuffered: the bootstrap receives the first payload, and only the
+	// stream forwarder entered after the bootstrap's context check receives the second,
+	// so the cancellation always lands mid-stream before the clean close.
+	chunks := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
+		chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
+		chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.in_progress"}`)}
 		e.cancel()
 		close(chunks)
 	}()

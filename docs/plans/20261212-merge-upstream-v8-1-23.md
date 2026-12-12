@@ -118,11 +118,11 @@
 - [x] run `go test ./...` and list every failure that is not in the Baseline under "Post-merge failures" in Technical Details, each assigned to Task 3, 4, 5 or 6. Exception to the pass rule: this task may end with failures, provided each one is listed and assigned. Tasks 3-6 must clear them.
 
 ### Task 3: Port per-key routing profiles and the selection pipeline onto upstream selection
-- [ ] verify the profile is resolved once in the public `Execute*` and carried through retries and fallback legs (`routing_profile.go`), including upstream's new execution paths: Decisions routing, Home dispatch, Antigravity failover
-- [ ] verify new selections run through `PipelineSelector` (`selection_pipeline.go`): hard-only availability → preferred account → `selection {primary, tiebreak}` → round-robin for leftover ties. Re-wire `pickNewSelection`/`pickWithoutSession` equivalents into upstream's `Pick` if the merge dropped them.
-- [ ] verify hard reserves filter new selections, and a soft reserve never breaks a live binding against upstream's new rebind paths (`rebindNeverForModel`, `InvalidateSession`, credential lockouts)
-- [ ] write/update tests: `test/key_routing_profiles_test.go`, `session_affinity_profile_test.go` pipeline cases, quota reserve tests. Add a case where upstream's per-model `rebind-on-models` and a soft reserve interact on a bound session.
-- [ ] run `go test ./sdk/cliproxy/auth/... ./test/...` and `go test -race ./sdk/cliproxy/auth/...`. No failures beyond the Baseline in these packages before Task 4. Commit as `fix: port routing profiles and selection pipeline onto upstream selection`.
+- [x] verify the profile is resolved once in the public `Execute*` and carried through retries and fallback legs (`routing_profile.go`), including upstream's new execution paths: Decisions routing, Home dispatch, Antigravity failover
+- [x] verify new selections run through `PipelineSelector` (`selection_pipeline.go`): hard-only availability → preferred account → `selection {primary, tiebreak}` → round-robin for leftover ties. Re-wire `pickNewSelection`/`pickWithoutSession` equivalents into upstream's `Pick` if the merge dropped them.
+- [x] verify hard reserves filter new selections, and a soft reserve never breaks a live binding against upstream's new rebind paths (`rebindNeverForModel`, `InvalidateSession`, credential lockouts)
+- [x] write/update tests: `test/key_routing_profiles_test.go`, `session_affinity_profile_test.go` pipeline cases, quota reserve tests. Add a case where upstream's per-model `rebind-on-models` and a soft reserve interact on a bound session.
+- [x] run `go test ./sdk/cliproxy/auth/... ./test/...` and `go test -race ./sdk/cliproxy/auth/...`. No failures beyond the Baseline in these packages before Task 4. Commit as `fix: port routing profiles and selection pipeline onto upstream selection`.
 
 ### Task 4: Adopt upstream callerScope for session bindings
 - [ ] grep guard: no `sessionBindingScope`, `sessionBindingKey`, or hand-built `::key:` binding keys remain anywhere in non-test or test Go code
@@ -215,6 +215,12 @@
   - **Task 6**: embedded Codex catalog expectations in `internal/registry`:
     - `TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55`, an upstream test that already fails at the v8.1.23 tag (the embedded `gpt-5.5` lists `audio`);
     - `TestCodexClientModelSupportsServiceTier`, a fork test asserting `gpt-5.5` has no `priority` tier, which the upstream catalog now lists again.
+- **Task 3 verification notes** (port of routing profiles and the selection pipeline, no production code change needed):
+  - profile resolution: the public `Execute`/`ExecuteCount`/`ExecuteStream` (`provider_fallback.go`) call `ensureRoutingProfile` once; the inner `execute*` calls are no-ops when the context already carries it, so retries, the Antigravity failover (inside the retry loop) and the fallback legs keep it. Decisions requests run through the same public `Execute*`; Home gets a nil profile by design. No inner path re-enters the public `Execute*` or drops context values (`context.WithoutCancel` keeps them). New test `TestKeyRoutingProfileCarriedThroughRetries` (`test/key_routing_profiles_test.go`);
+  - pipeline: `service_config.go` still installs `PipelineSelector` (wrapped by `SessionAffinitySelector`); `pickWithoutSession`/`pickNewSelection` serve every new selection in `selector.go` (cold binding, cache-hit reselect, LCP, sticky-off, count-tokens), and hand the pipeline only hard-reserve-filtered, pre-marked candidates;
+  - reserves vs upstream rebind paths: bindings are validated by `getSelectorAvailableAuthsAcrossPriorities` (no reserve), so a soft or hard reserve never breaks a live binding; `rebindNeverForModel` refuses instead of rebinding. New test `TestSessionAffinityRebindOnModelsKeepsSoftReservedBinding`;
+  - remaining failures in `./sdk/cliproxy/auth/...` and `./test/...` are exactly the six Task 5 entries under "Post-merge failures";
+  - the race run exposed `TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure` as flaky; it also fails at the plain v8.1.23 tag (its goroutine could cancel before the post-bootstrap `execCtx.Err()` check). It and `TestIssue7720_CanceledStreamDoesNotRecordSuccess` now hand chunks over an unbuffered channel, so the cancellation always lands mid-stream (900 race runs green).
 - **Panel contract differences**: (filled by Task 7)
 
 ## Post-Completion
