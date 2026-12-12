@@ -149,26 +149,26 @@
 - [x] ➕ clear the two Task 6 registry entries under "Post-merge failures" (see Task 6 notes)
 
 ### Task 7: Isolated smoke run against a copy of the live config
-- [ ] secret handling, mandatory for every step:
+- [x] secret handling, mandatory for every step:
   - never print, echo, log or commit client keys, the management key, API keys, or the config copy;
   - read keys into shell variables only and mask any output that may contain them;
   - never copy `~/Library/Application Support/CLIProxyAPI/auth/` (OAuth refresh tokens rotate, so a second instance would log out the live one);
   - do not stop, restart or reconfigure the live `local.clipproxyapi` service;
   - put all smoke files outside the repository worktree.
-- [ ] build the merged binary to a `mktemp -d` dir. Copy the live `config.yaml` there and in the copy set `server.port` to a free port (e.g. 18417), `oauth.auth-dir` to a new empty temp dir, and logs to the temp dir. Start the binary with cwd set to the temp dir. Confirm it loads without errors. Its startup warnings must equal the live ones (today only the `routing.providers.claude.fallback: mode and mappings are ignored` warning).
-- [ ] management round trip on the smoke instance, authenticating with the plaintext key from `management-key.txt`: GET `/v8/management/config`, PUT the same content with its ETag. The config copy's sha256 must be unchanged.
+- [x] build the merged binary to a `mktemp -d` dir. Copy the live `config.yaml` there and in the copy set `server.port` to a free port (e.g. 18417), `oauth.auth-dir` to a new empty temp dir, and logs to the temp dir. Start the binary with cwd set to the temp dir. Confirm it loads without errors. Its startup warnings must equal the live ones (today only the `routing.providers.claude.fallback: mode and mappings are ignored` warning).
+- [x] management round trip on the smoke instance, authenticating with the plaintext key from `management-key.txt`: GET `/v8/management/config`, PUT the same content with its ETag. The config copy's sha256 must be unchanged.
   - ⚠️ from Task 6: the first start rewrites the config copy (upstream persists `server.server-id` and re-encodes with 2-space indentation), so take the reference sha256 after startup, not from the original copy. Confirm the startup rewrite adds only `server.server-id`.
-- [ ] live requests through the smoke instance, using client keys from the copy:
+- [x] live requests through the smoke instance, using client keys from the copy:
   - a Claude model on the shared profile must be served via the Mac mini API-key fallback, with `Routing claude request to API key fallback` in the smoke log;
   - a Claude request with the profile key (Claude `disabled`) must get a 403 `provider_disabled`;
   - a Codex request with the profile key must get a clean error and no fallback attempt;
   - `/v1/models` must answer 200.
-- [ ] panel contract diff. GET these endpoints on both the smoke instance and the live :8317: `routing/profiles`, `routing/strategy`, `routing/activity`, `routing/claude-fallback`, `config/routing/claude-fallback`, `config/api-keys`, `config/api-keys/claude`, `config/oauth/providers/codex/fast-mode`, `config/optional`, `credentials/fields`, `credentials/status`, `observability/logs/storage`. Never call `routing/cooldown/reset`, `requests/api-call` or `credentials/download`.
+- [x] panel contract diff. GET these endpoints on both the smoke instance and the live :8317: `routing/profiles`, `routing/strategy`, `routing/activity`, `routing/claude-fallback`, `config/routing/claude-fallback`, `config/api-keys`, `config/api-keys/claude`, `config/oauth/providers/codex/fast-mode`, `config/optional`, `credentials/fields`, `credentials/status`, `observability/logs/storage`. Never call `routing/cooldown/reset`, `requests/api-call` or `credentials/download`.
   - Flatten each response to sorted JSON key paths, with array elements collapsed and values dropped, and diff the two.
   - A path missing only because an array is empty on the smoke instance (no OAuth credentials) is not a regression.
   - Record every other difference in Technical Details and either fix it or justify it.
-- [ ] stop the smoke process, delete the temp dirs (they hold a config copy with secrets), and confirm `git status` in the worktree shows no stray files
-- [ ] add a Go test for any defect this task found. Re-run the affected packages; they must pass before Task 8.
+- [x] stop the smoke process, delete the temp dirs (they hold a config copy with secrets), and confirm `git status` in the worktree shows no stray files
+- [x] add a Go test for any defect this task found. Re-run the affected packages; they must pass before Task 8. (No defect found, so no test was added and no package was affected; see Task 7 notes.)
 
 ### Task 8: Verify acceptance criteria
 - [ ] verify every fork invariant from Overview holds: per-key profiles, session affinity per caller, reserves and tiebreaks, disabled provider, `mode: subscription/api`, API-key fallback
@@ -250,7 +250,17 @@
   - new tests: `internal/config/live_shape_roundtrip_test.go` over the fixture `internal/config/testdata/live-shaped-v8.yaml` (fork keys load, startup adds only `server-id` and is idempotent, an unchanged save keeps every value and reaches a fixed point, an edit save adds no upstream-only root), and `internal/api/handlers/management/config_v8_live_shape_test.go` (whole-document round trip is byte-identical and its ETag matches the written bytes; GET of `routing/providers` and a key-profile flag; a key-profile provider PATCH keeps shared providers, adds no upstream-only root, and shows in `routing/profiles`);
   - registry: `TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55` failed because upstream's Astra catalog regeneration (`ffe3be244`) re-added `audio` to `gpt-5.5`, which upstream had removed in `5fec95cf4` (#8036). The `audio` entry was removed again. The served Codex catalog filters modalities to text/image anyway. `TestCodexClientModelSupportsServiceTier` read the embedded catalog's tiers, which AGENTS.md forbids for tier tests; it now loads its own fixture catalog. Production behavior is unchanged: tiers come from the remote-refreshed catalog. Note that the embedded catalog now lists `priority` for `gpt-5.5`, so `speed: fast` applies to it when the remote catalog says the same;
   - `go test ./...`: no failures.
-- **Panel contract differences**: (filled by Task 7)
+- **Task 7 notes** (isolated smoke run, 2026-12-12, merged `HEAD` `9bb76cf58` built as `dev`):
+  - setup: binary, config copy and an empty auth-dir in `mktemp -d` dirs under `/tmp`, port 18417, cwd = temp dir. Discovery was already off in the live config. Logs went to `<auth-dir>/logs` (no `logs/` in cwd, which is the existing `ResolveLogDirectory` fallback). The live service, its auth dir and its config were not touched. The live binary was only copied to a temp dir to start a reference instance (port 18418, empty auth-dir) twice for a few seconds;
+  - startup: loads without errors, `2 clients (1 Claude API keys + 1 Codex keys)`. The one distinct warning is `routing.providers.claude.fallback: mode and mappings are ignored when target is api`, the same as on live. The merged binary prints it 3 times at startup (the deployed binary prints it twice), and 2 times on a config reload after a management write (the live main.log has it once per reload). Upstream's loader parses the config once more. This is log noise only, so it was not changed;
+  - startup rewrite: a whitespace-insensitive diff against the source config shows only the added `server.server-id` (plus the 2-space re-indent from Task 6). The reference sha256 was taken after startup;
+  - management round trip: `GET /config.yaml` returns the file bytes, and its ETag is the file sha256. `PUT /config.yaml` of the same bytes with that `If-Match` returns 200 with the same ETag, and the file sha256 is unchanged. A stale `If-Match` gets 412 and leaves the file alone. `GET /config` (JSON) also carries the file's ETag, but a JSON whole-document `PUT /config` re-serializes the document with sorted keys, so the sha changes. The deployed binary does the same (checked on the reference instance), so this is existing behavior, not a merge regression. The panel's whole-document path is `config.yaml`;
+  - live requests: Claude (`claude-haiku-4-5-20251001`, `/v1/messages`) on a shared-profile key got 200 from the Mac mini API key, and the log shows `Routing claude request to API key fallback provider=claude`. The profile key got 403 on Claude, with `code: provider_disabled` on `/v1/chat/completions` and `permission_error` with the same message on `/v1/messages`. Codex `gpt-6.3-astra` with the profile key got a clean 503 `auth_not_found: no subscription credentials for codex` and no fallback log line. `/v1/models` returned 200 for both keys and lists `gpt-6.3-astra`;
+  - no defect was found, so no Go test was added.
+- **Panel contract differences** (Task 7, response key paths: arrays collapsed, values dropped, smoke vs live :8317):
+  - `routing/claude-fallback`: `models.codex.[]` exists only on live. The smoke instance has no Codex OAuth credentials, so `models.codex` is an empty array there. Not a regression (empty-array rule);
+  - `routing/profiles`, `routing/activity`, `config/api-keys`, `config/api-keys/claude`, `observability/logs/storage`: identical;
+  - `routing/strategy`, `config/routing/claude-fallback`, `config/oauth/providers/codex/fast-mode`, `config/optional`, `credentials/fields`, `credentials/status`: 404 on both instances (not routes in either binary), so their contract matches. Their existing neighbours were diffed too: `config/routing` is identical, `config/routing/strategy` is a scalar on both, and `credentials` has the same top level (`files`, `observed_at`, `quota_reserve_max_levels`), with `files` empty on the smoke instance.
 
 ## Post-Completion
 *Manual, user-driven. Not executed by loopai.*
