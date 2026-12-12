@@ -3995,9 +3995,6 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 // deadline. The pool follows the request's routing profile, resolved here when
 // ctx carries none, so a credential its provider policy excludes never counts.
 func (m *Manager) AnnotateMidStreamOverloadRetryAfter(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error) error {
-	if m != nil && !m.HomeEnabled() {
-		ctx = m.ensureRoutingProfile(ctx)
-	}
 	return m.annotateMidStreamOverloadRetryAfterAt(ctx, providers, model, opts, failedAuthID, err, time.Now())
 }
 
@@ -4023,6 +4020,7 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
 	if trimmedFailed := strings.TrimSpace(failedAuthID); trimmedFailed != "" {
 		excluded = map[string]struct{}{trimmedFailed: {}}
 	}
+	ctx = m.ensureRoutingProfile(ctx)
 	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, excluded, true)
 	if snap.hasOtherUnblocked {
 		return &poolRetryAfterError{cause: err}

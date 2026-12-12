@@ -497,31 +497,37 @@ func TestAutoModelExecutionKeepsProfileAcrossReload(t *testing.T) {
 	}
 }
 
-// Credential selection matches a request's credentials by its base model, so a
-// model registered only under its suffixed name ("x(high)" without "x") has no
-// credential that serves it. "auto" skips such a model for an older one the key
-// can run instead of resolving to a request that selection rejects.
-func TestAutoModelSkipsModelRegisteredOnlyWithSuffix(t *testing.T) {
+// Credential selection also accepts a credential that registers the request's
+// exact suffixed model, so a model registered only under its suffixed name
+// ("x(high)" without "x") is served. "auto" counts it like selection does,
+// resolves to it over an older model, and the request runs on that credential.
+func TestAutoModelCountsModelRegisteredOnlyWithSuffix(t *testing.T) {
 	const (
-		codexClientID = "auto-model-suffix-only-codex-client"
+		codexAuthID   = "auto-model-suffix-only-codex"
 		suffixedModel = "auto-model-suffix-only-x(high)"
 		olderModel    = "auto-model-suffix-only-older"
 	)
 	h, ctx := newAutoModelDisabledClaudeHandler(t, "auto-model-suffix-only-claude-disabled-key")
-	reg := registry.GetGlobalRegistry()
+	codex := &interceptorCaptureExecutor{provider: "codex"}
+	h.AuthManager.RegisterExecutor(codex)
 	const newest = int64(1) << 62
-	reg.RegisterClient(codexClientID, "codex", []*registry.ModelInfo{
+	registerAutoModelCodexAuth(t, h, &coreauth.Auth{ID: codexAuthID, Provider: "codex", Status: coreauth.StatusActive}, []*registry.ModelInfo{
 		{ID: suffixedModel, Created: newest},
 		{ID: olderModel, Created: newest - 1},
 	})
-	t.Cleanup(func() { reg.UnregisterClient(codexClientID) })
 
 	providers, model, errMsg := h.getRequestDetailsWithOptions(ctx, "auto", false, modelExecutionOptions{})
 	if errMsg != nil {
 		t.Fatalf("auto with a model registered only with its suffix: %d %v", errMsg.StatusCode, errMsg.Error)
 	}
-	if model != olderModel || !slices.Equal(providers, []string{"codex"}) {
-		t.Fatalf("auto resolved to %q with providers %v; want %q on codex", model, providers, olderModel)
+	if model != suffixedModel || !slices.Equal(providers, []string{"codex"}) {
+		t.Fatalf("auto resolved to %q with providers %v; want %q on codex", model, providers, suffixedModel)
+	}
+	if _, _, errExec := h.ExecuteWithAuthManager(ctx, "openai", "auto", []byte(`{"model":"auto"}`), ""); errExec != nil {
+		t.Fatalf("execute auto: %d %v, want it served by Codex", errExec.StatusCode, errExec.Error)
+	}
+	if req, _ := codex.captured(); req.Model != suffixedModel {
+		t.Fatalf("codex executor model = %q, want %q", req.Model, suffixedModel)
 	}
 }
 
@@ -582,8 +588,8 @@ func registerAutoModelCodexAuth(t *testing.T, h *BaseAPIHandler, auth *coreauth.
 // Credential selection runs "x(high)", routed to Codex by its full name, on any
 // Codex credential that registers the base model in any case, not only on the
 // credentials that register "x(high)": with credential A registering "x(high)"
-// and credential B registering "X", "auto" resolves to "x(high)" and the request
-// runs on B, as an explicit "x(high)" does.
+// but cooling down for it and credential B registering "X", "auto" resolves to
+// "x(high)" and the request runs on B, as an explicit "x(high)" does.
 func TestAutoModelCountsSuffixedModelServedByAnotherCredential(t *testing.T) {
 	const (
 		suffixedAuthID = "auto-model-split-suffixed-codex"
@@ -606,6 +612,13 @@ func TestAutoModelCountsSuffixedModelServedByAnotherCredential(t *testing.T) {
 	})
 	registerAutoModelCodexAuth(t, h, &coreauth.Auth{ID: baseAuthID, Provider: "codex", Status: coreauth.StatusActive}, []*registry.ModelInfo{
 		{ID: mixedBase, Created: newest - 2},
+	})
+	// A serves "x(high)" through its exact registration too; take it out so
+	// only B can count.
+	retryAfter := time.Hour
+	h.AuthManager.MarkResult(context.Background(), coreauth.Result{
+		AuthID: suffixedAuthID, Provider: "codex", Model: suffixedModel,
+		Error: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate limited"}, RetryAfter: &retryAfter,
 	})
 
 	providers, model, errMsg := h.getRequestDetailsWithOptions(ctx, "auto", false, modelExecutionOptions{})

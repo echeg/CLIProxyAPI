@@ -424,12 +424,14 @@ routing:
   #     errors (429, 401/402/403, 404/model support, invalid_grant) rebind as normal.
   #   - "never": never move or fail over an established session to another credential;
   #     keep the binding and return the error (or retry the same credential) instead.
-  # Ignored when routing.session-affinity is false.
+  # Ignored when no profile enables session affinity; applies only to requests whose
+  # profile has session affinity on.
   session-affinity-rebind-on: "any"
   # Models that always use the "never" rebind policy regardless of session-affinity-rebind-on.
   # Unlisted models keep the global session-affinity-rebind-on policy. Matching ignores case
   # and thinking suffixes (e.g. "claude-fable-5-2(high)" matches "claude-fable-5-2").
-  # Empty by default. Ignored when routing.session-affinity is false.
+  # Empty by default. Ignored when no profile enables session affinity; applies only to
+  # requests whose profile has session affinity on.
   # session-affinity-rebind-on-models:
   #   - "claude-fable-5-2"
 

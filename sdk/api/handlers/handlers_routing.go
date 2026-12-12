@@ -277,13 +277,13 @@ func (h *BaseAPIHandler) ResolveAutoModelForRequest(ctx context.Context, modelNa
 		// the base model's, so one provider may register "x(high)" while another
 		// registers "x", or the full name's when no provider registers the base
 		// model), and credential selection runs the request on the clients of
-		// that registration's providers that register the base model, compared
-		// case-insensitively, or the model their OAuth alias or prefix maps it
-		// to (authSupportsRouteModel), each available when it is not cooling
-		// down for the model selection checks (the alias's upstream model, not
-		// the base model). So a model registered only under its suffixed name
-		// is skipped, while one that a client serves through "X" or a forked
-		// alias is not. Only enabled providers' clients count, so a model
+		// that registration's providers that register the full name or the base
+		// model, compared case-insensitively, or the model their OAuth alias or
+		// prefix maps it to (authSupportsRouteModel), each available when it is
+		// not cooling down for the model selection checks (the alias's upstream
+		// model, not the base model). So a model registered only under its
+		// suffixed name counts, as does one that a client serves through "X" or
+		// a forked alias. Only enabled providers' clients count, so a model
 		// routed only to disabled providers is skipped before the auths are
 		// scanned for selection keys.
 		routeModel = func(modelID string) (registry.ModelRoute, bool) {
@@ -305,18 +305,24 @@ func (h *BaseAPIHandler) ResolveAutoModelForRequest(ctx context.Context, modelNa
 }
 
 // routedModel returns the registered model a request for model is routed by and
-// the providers it is routed to: its base model, or, when no provider registers
-// the base model, the full name, each as util.GetRegisteredModelProviders
-// matches it (possibly lowercased). The fallback supports custom models
+// the providers it is routed to: its base model, or the full name when no
+// provider registers the base model or Copilot registers the full name exactly,
+// each as util.GetRegisteredModelProviders matches it (possibly lowercased). The fallback supports custom models
 // registered with their full suffixed name (e.g., "my-model(8192)"); it was
 // evaluated in Story 11.8 and is intentionally preserved.
 func routedModel(model string) (string, []string) {
-	baseModel := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	return registeredModelRoute(model, strings.TrimSpace(thinking.ParseSuffix(model).ModelName))
+}
+
+// registeredModelRoute returns the registry key a request for modelName is
+// routed by and its providers: those of baseModel, or of the full name when no
+// provider registers baseModel or Copilot registers the full name exactly.
+// routedModel and RegisteredModelProviders share it so routing checks and
+// routing follow one rule.
+func registeredModelRoute(modelName, baseModel string) (string, []string) {
 	registeredID, providers := util.GetRegisteredModelProviders(baseModel)
-	if baseModel != model {
-		// Exact Copilot routes take precedence over base-model inference
-		// (RegisteredModelProviders).
-		exactID, exactProviders := util.GetRegisteredModelProviders(model)
+	if baseModel != modelName {
+		exactID, exactProviders := util.GetRegisteredModelProviders(modelName)
 		if len(providers) == 0 || slices.Contains(exactProviders, "copilot") {
 			return exactID, exactProviders
 		}
@@ -404,13 +410,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(ctx context.Context, model
 // RegisteredModelProviders resolves a model and its suffix-free base against
 // the registry. Exact Copilot routes take precedence over base-model inference.
 func RegisteredModelProviders(modelName, baseModel string) []string {
-	providers := util.GetProviderName(baseModel)
-	if baseModel != modelName {
-		exactProviders := util.GetProviderName(modelName)
-		if len(providers) == 0 || slices.Contains(exactProviders, "copilot") {
-			return exactProviders
-		}
-	}
+	_, providers := registeredModelRoute(modelName, baseModel)
 	return providers
 }
 

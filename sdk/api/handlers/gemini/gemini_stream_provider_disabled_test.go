@@ -40,8 +40,10 @@ func geminiStreamProviderDisabledRefusal(t *testing.T) error {
 }
 
 // A refusal that arrives after a pre-first-token keep-alive committed the Gemini
-// or Interactions stream is written in-band; it must keep its own type and code
-// instead of the 403 default (insufficient_quota).
+// or Interactions stream is written in-band; it must keep its provider_disabled
+// marker instead of the 403 default: the Interactions event as its OpenAI type
+// and code (not insufficient_quota), the streamGenerateContent frame as the
+// ErrorInfo reason of a Google RPC error that genai still decodes.
 func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	refusal := geminiStreamProviderDisabledRefusal(t)
@@ -72,21 +74,34 @@ func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 			tc.forward(h, c, errs)
 
 			body := recorder.Body.String()
-			data := ""
 			if tc.rawFrame {
+				// genai decodes the frame as an APIError (integer code), so the
+				// refusal keeps the Google RPC shape and carries provider_disabled
+				// as its ErrorInfo reason.
 				if strings.HasPrefix(body, "event:") || !strings.HasSuffix(body, "\n\n") {
 					t.Fatalf("body = %q, want a raw JSON error frame", body)
 				}
-				data = strings.TrimSpace(body)
-			} else {
-				for _, line := range strings.Split(body, "\n") {
-					if payload, ok := strings.CutPrefix(line, "data: "); ok {
-						data = payload
-					}
+				_, apiErrors := parseGoGenAIStream(t, recorder.Body.Bytes())
+				if len(apiErrors) != 1 {
+					t.Fatalf("api errors = %+v, want one; body=%q", apiErrors, body)
 				}
-				if !strings.HasPrefix(body, "event: error\n") || data == "" {
-					t.Fatalf("body = %q, want an SSE error event", body)
+				apiErr := apiErrors[0]
+				if apiErr.Code != http.StatusForbidden || apiErr.Status != "PERMISSION_DENIED" || apiErr.Message != geminiStreamDisabledMessage {
+					t.Fatalf("api error = %+v, want 403 PERMISSION_DENIED %q", apiErr, geminiStreamDisabledMessage)
 				}
+				if len(apiErr.Details) != 1 || apiErr.Details[0]["@type"] != "type.googleapis.com/google.rpc.ErrorInfo" || apiErr.Details[0]["reason"] != "provider_disabled" {
+					t.Fatalf("api error details = %v, want an ErrorInfo with reason provider_disabled", apiErr.Details)
+				}
+				return
+			}
+			data := ""
+			for _, line := range strings.Split(body, "\n") {
+				if payload, ok := strings.CutPrefix(line, "data: "); ok {
+					data = payload
+				}
+			}
+			if !strings.HasPrefix(body, "event: error\n") || data == "" {
+				t.Fatalf("body = %q, want an SSE error event", body)
 			}
 			errNode := ojson.Get(data, "error")
 			if code, errType, message := errNode.Get("code").String(), errNode.Get("type").String(), errNode.Get("message").String(); code != "provider_disabled" || errType != "permission_error" || message != geminiStreamDisabledMessage {

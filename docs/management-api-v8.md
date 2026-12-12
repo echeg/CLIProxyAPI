@@ -109,7 +109,10 @@ the whole configuration file, so it is the same for every path. A write
 (`PUT`, `PATCH`, `DELETE`) may send that tag in `If-Match`; when the file has
 changed since, the write returns `412` `{"error": "precondition_failed"}` with
 the `ETag` of the current file and leaves the file unchanged. `If-Match: *`
-matches any version, and a write without `If-Match` is unconditional. The
+matches any version, and a write without `If-Match` skips the version check.
+When the file changes while a write is being processed, the write leaves the
+file unchanged and returns the `ETag` of the current file with `409`
+`{"error": "config_changed"}` (without `If-Match`) or `412` (with it). The
 comparison is strong: a list of tags matches when one of them does, while a
 weak tag (`W/"..."`, as a compressing proxy may send) or a malformed tag never
 matches, and an `If-Match` header that is present but blank returns `412`.
@@ -440,8 +443,9 @@ profile paths use the 12-hex key hash, for example
 - The API leg runs only on the provider that owns the fallback: other providers
   of the request are not retried in it.
 - The API leg neither reads nor writes session bindings (also under
-  `rebind-on: never`), so the next request of the session starts from the
-  subscriptions again. A Responses websocket connection whose turn was served by
+  `rebind-on: never` or for a model listed in `rebind-on-models`), so the next
+  request of the session starts from the subscriptions again. A Responses
+  websocket connection whose turn was served by
   a Codex API key over an upstream websocket pins that key, because the upstream
   websocket holds the conversation state. The pin is kept while no subscription
   is available, so incremental turns continue on the key without a replay. At
@@ -481,8 +485,9 @@ profile paths use the 12-hex key hash, for example
   `codex.response-steering` stay on the pinned credential without the turn-start
   check, and a pin in HTTP upstream mode after a local compaction turn returns the
   error for the failing turn instead of reaching the `api` fallback. Under
-  `rebind-on: never` the turn-start check does not consider the session's
-  binding: while the bound subscription cools down and another one is
+  `rebind-on: never` (or for a model listed in `rebind-on-models`) the
+  turn-start check does not consider the session's binding: while the bound
+  subscription cools down and another one is
   available, each incremental turn on an upstream websocket gets the `1012`
   replay close and the replay lands on the API key again.
 - Home mode and scheduler plugins keep their own selection: the provider policy,

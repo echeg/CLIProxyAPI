@@ -348,11 +348,11 @@ func TestResponsesWebsocketHomeEnabledSkipsGlobalAutoResolution(t *testing.T) {
 	})
 
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
-	if got := h.responsesWebsocketResolvedModelName("auto"); got != "auto" {
-		t.Fatalf("responsesWebsocketResolvedModelName(auto) under HomeEnabled = %q, want %q", got, "auto")
+	if got := h.responsesWebsocketResolvedModel(context.Background(), "auto"); got != "auto" {
+		t.Fatalf("responsesWebsocketResolvedModel(auto) under HomeEnabled = %q, want %q", got, "auto")
 	}
-	if got := h.responsesWebsocketResolvedModelName("auto(high)"); got != "auto(high)" {
-		t.Fatalf("responsesWebsocketResolvedModelName(auto(high)) under HomeEnabled = %q, want %q", got, "auto(high)")
+	if got := h.responsesWebsocketResolvedModel(context.Background(), "auto(high)"); got != "auto(high)" {
+		t.Fatalf("responsesWebsocketResolvedModel(auto(high)) under HomeEnabled = %q, want %q", got, "auto(high)")
 	}
 	router := gin.New()
 	router.GET("/v1/responses/ws", h.ResponsesWebsocket)

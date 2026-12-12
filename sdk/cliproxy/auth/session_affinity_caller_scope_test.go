@@ -176,3 +176,42 @@ func TestSessionAffinityStickyOffIgnoresCallerScopedBinding(t *testing.T) {
 		t.Fatalf("caller binding after sticky-off requests = %q, %t; want unchanged b", authID, ok)
 	}
 }
+
+// LookupAffinity probes every caller scope on the Antigravity latest-selection
+// path too: for "antigravity" and "mixed" it reports the caller's latest
+// credential over a stale exact binding, and "ambiguous" once another caller's
+// latest selection for the session is on a different credential.
+func TestLookupAffinityFindsCallerScopedAntigravityLatestBinding(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
+	const modelA, modelB = "gemini-3-flash", "claude-sonnet-4-6"
+	headers := http.Header{"X-Session-Id": {"ag-caller-scoped"}}
+	payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn"}]}]}}`)
+	id, _, _ := extractExplicitSessionIDsWithAliases(headers, payload, nil)
+	id = cliproxysession.BoundSessionIdentity(id)
+	if id == "" {
+		t.Fatal("test request did not provide an explicit session")
+	}
+	bind := func(scope, model, authID string) string {
+		key := sessionAffinityCacheKey("antigravity", id, model, scope)
+		selector.cache.setSessionAliasesPreserveForeignOwners(authID, "antigravity", id, key, false, []string{key}, nil, scope)
+		return key
+	}
+	scopeA := cliproxysession.CallerScope("ag-client-key-a")
+	exactKey := bind(scopeA, modelA, "account-a")
+	bind(scopeA, modelB, "account-b")
+	// A stale exact binding that takes no part in selection ordering.
+	selector.cache.CompareAndDelete(exactKey, "account-b")
+	selector.cache.Set(exactKey, "account-a")
+
+	for _, provider := range []string{"antigravity", "mixed"} {
+		if got, status := selector.LookupAffinity(provider, modelA, id); got != "account-b" || status != "bound" {
+			t.Fatalf("LookupAffinity(%s) = (%q, %q), want the caller's latest account-b", provider, got, status)
+		}
+	}
+
+	bind(cliproxysession.CallerScope("ag-client-key-b"), modelA, "account-c")
+	if got, status := selector.LookupAffinity("antigravity", modelA, id); status != "ambiguous" {
+		t.Fatalf("LookupAffinity() = (%q, %q), want ambiguous across two callers", got, status)
+	}
+}

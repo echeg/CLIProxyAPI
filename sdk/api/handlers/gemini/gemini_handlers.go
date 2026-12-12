@@ -428,8 +428,7 @@ func (h *GeminiAPIHandler) forwardGeminiStream(c *gin.Context, flusher http.Flus
 			}
 			body := buildGeminiErrorResponseBody(status, errText)
 			if coreauth.IsProviderDisabledError(errMsg.Error) {
-				// Keep the routing-profile refusal code (provider_disabled) for clients.
-				body = handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
+				body = buildGeminiProviderDisabledErrorBody(status, errText)
 			}
 			if alt == "" {
 				// Emit a raw Google APIError JSON frame without "event: error" or "data:"
@@ -501,6 +500,27 @@ func extractGeminiErrorMessage(raw, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+// geminiProviderDisabledReason is the ErrorInfo reason of a routing-profile
+// refusal (coreauth.IsProviderDisabledError), the Google counterpart of the
+// OpenAI error code provider_disabled.
+const geminiProviderDisabledReason = "provider_disabled"
+
+// buildGeminiProviderDisabledErrorBody builds the Google RPC error of a
+// routing-profile refusal. It keeps the shape genai decodes as an APIError and
+// carries provider_disabled as the reason of an ErrorInfo detail.
+func buildGeminiProviderDisabledErrorBody(status int, message string) []byte {
+	payload, errMarshal := json.Marshal(geminiErrorResponse{Error: &geminiErrorDetail{
+		Code:    status,
+		Message: message,
+		Status:  geminiRPCStatusFromHTTPStatus(status),
+		Details: []map[string]any{{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": geminiProviderDisabledReason}},
+	}})
+	if errMarshal != nil {
+		return buildGeminiErrorResponseBody(status, message)
+	}
+	return payload
 }
 
 // buildGeminiErrorResponseBody builds a compact single-line Google RPC error

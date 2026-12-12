@@ -225,11 +225,10 @@ func TestGetFirstAvailableModelMatchingCountsRoutedModel(t *testing.T) {
 }
 
 // A request routed by a full suffixed name runs on the clients of that
-// registration that support its base model, compared case-insensitively as
-// credential selection does: a client that also registers the base model in
-// another case counts, one that registers only the suffixed name does not.
+// registration that credential selection accepts: one that registers the
+// suffixed name itself or its base model, each compared case-insensitively.
 // Availability is that of the requested model's registration.
-func TestFirstModelMatchingCountsRoutedClientsSupportingBaseModel(t *testing.T) {
+func TestFirstModelMatchingCountsRoutedClientsSelectionAccepts(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("suffix-only-client", "codex", []*ModelInfo{{ID: "only-y(high)", Created: 500}})
 	r.RegisterClient("mixed-case-client", "codex", []*ModelInfo{
@@ -251,32 +250,41 @@ func TestFirstModelMatchingCountsRoutedClientsSupportingBaseModel(t *testing.T) 
 		return ModelRoute{Model: modelID, ID: modelID, BaseModel: modelID}, true
 	}
 
-	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "case-x(high)" {
-		t.Fatalf("available = %q, %v; want case-x(high)", got, err)
+	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "only-y(high)" {
+		t.Fatalf("available = %q, %v; want only-y(high), served by the client of the suffixed name", got, err)
 	}
-	if got, err := r.GetFirstRegisteredModelMatching(acceptAll, fullName); err != nil || got != "case-x(high)" {
-		t.Fatalf("registered = %q, %v; want case-x(high)", got, err)
+	if got, err := r.GetFirstRegisteredModelMatching(acceptAll, fullName); err != nil || got != "only-y(high)" {
+		t.Fatalf("registered = %q, %v; want only-y(high)", got, err)
 	}
 	notCodex := func(provider string) bool { return provider != "codex" }
 	if got, err := r.GetFirstRegisteredModelMatching(notCodex, fullName); err == nil {
 		t.Fatalf("registered without codex = %q, want an error", got)
 	}
 
-	// The healthy client of the suffixed name does not support the base model.
-	r.SetModelQuotaExceeded("mixed-case-client", "case-x(high)")
-	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "older" {
-		t.Fatalf("available with the supporting client cooling down = %q, %v; want older", got, err)
+	r.SetModelQuotaExceeded("suffix-only-client", "only-y(high)")
+	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "case-x(high)" {
+		t.Fatalf("available with only-y(high) cooling down = %q, %v; want case-x(high)", got, err)
 	}
-	if got, err := r.GetFirstRegisteredModelMatching(acceptAll, fullName); err != nil || got != "case-x(high)" {
-		t.Fatalf("registered with the supporting client cooling down = %q, %v; want case-x(high)", got, err)
+	// Each client of case-x(high) counts by its own registration of it.
+	r.SetModelQuotaExceeded("mixed-case-client", "case-x(high)")
+	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "case-x(high)" {
+		t.Fatalf("available with one client cooling down = %q, %v; want case-x(high) on the other", got, err)
+	}
+	r.SetModelQuotaExceeded("suffixed-copy-client", "case-x(high)")
+	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, fullName); err != nil || got != "older" {
+		t.Fatalf("available with every client cooling down = %q, %v; want older", got, err)
+	}
+	if got, err := r.GetFirstRegisteredModelMatching(acceptAll, fullName); err != nil || got != "only-y(high)" {
+		t.Fatalf("registered with every client cooling down = %q, %v; want only-y(high)", got, err)
 	}
 }
 
 // Credential selection runs a routed request on any client of the routed
 // registration's providers that it accepts, not only on the clients of that
 // registration: a client that registers the base model in another case counts
-// with its own state for that model, and a client counts for the model its
-// selection key names (a forked OAuth alias's upstream model).
+// with its own state for that model, and a client with a selection key (a
+// forked OAuth alias's upstream model) counts with the state reported with it,
+// not by its registration.
 func TestFirstModelMatchingCountsAcceptedClientsOfRoutedProviders(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("split-suffixed-client", "codex", []*ModelInfo{{ID: "split-x(high)", Created: 500}})
@@ -302,12 +310,14 @@ func TestFirstModelMatchingCountsAcceptedClientsOfRoutedProviders(t *testing.T) 
 	withAliasKey := route(map[string]SelectionKey{"alias-client": {Model: "upstream-y"}})
 	withCoolingAliasKey := route(map[string]SelectionKey{"alias-client": {Model: "upstream-y", Unavailable: true}})
 
+	r.SetModelQuotaExceeded("split-suffixed-client", "split-x(high)")
 	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, withoutKeys); err != nil || got != "split-x(high)" {
 		t.Fatalf("available = %q, %v; want split-x(high) (served by the client of Split-X)", got, err)
 	}
 	r.SetModelQuotaExceeded("split-base-client", "Split-X")
+	r.SetModelQuotaExceeded("alias-client", "alias-x(high)")
 	if got, err := r.GetFirstAvailableModelMatching("", acceptAll, withoutKeys); err != nil || got != "older" {
-		t.Fatalf("available with Split-X cooling down = %q, %v; want older (alias-x(high) has no selection key)", got, err)
+		t.Fatalf("available with Split-X and alias-x(high) cooling down = %q, %v; want older", got, err)
 	}
 	if got, err := r.GetFirstRegisteredModelMatching(acceptAll, withoutKeys); err != nil || got != "split-x(high)" {
 		t.Fatalf("registered with Split-X cooling down = %q, %v; want split-x(high)", got, err)
@@ -341,8 +351,10 @@ func TestFirstAvailableModelMatchingChecksSelectionKeyState(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newTestModelRegistry()
 			r.RegisterClient("alias-client", "codex", tc.models)
-			// Lists the requested model without serving it: it lacks the base model.
+			// Lists the requested model, which selection serves on it too, so it
+			// cools down to leave the decision to the alias client.
 			r.RegisterClient("listing-client", "codex", []*ModelInfo{{ID: "fork-x(high)", Created: 500}})
+			r.SetModelQuotaExceeded("listing-client", "fork-x(high)")
 			r.RegisterClient("older-client", "codex", []*ModelInfo{{ID: "older", Created: 200}})
 			acceptAll := func(string) bool { return true }
 			route := func(key SelectionKey) ModelRouter {

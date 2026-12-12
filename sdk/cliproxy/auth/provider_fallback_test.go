@@ -325,6 +325,51 @@ func TestAPIFallbackIgnoresSessionBindingUnderRebindNever(t *testing.T) {
 	}
 }
 
+// Under rebind-on: never a retry round of a bound session stays on the bound
+// credential. The API leg reads no session binding (its profile has session
+// affinity off), so a transient API key failure is retried on the key itself
+// instead of being pinned to the subscription the session is bound to.
+func TestAPIFallbackRetriesAPIKeyUnderRebindNever(t *testing.T) {
+	prevTransient := transientErrorCooldownSeconds.Load()
+	transientErrorCooldownSeconds.Store(-1)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
+	for _, path := range []string{"execute", "count", "stream"} {
+		t.Run(path, func(t *testing.T) {
+			f := newAPIFallbackFixture(t, "claude", 1, nil)
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: NewPipelineSelector(f.m.SharedSelection), TTL: time.Hour, RebindOn: SessionAffinityRebindOnNever})
+			t.Cleanup(selector.Stop)
+			f.m.SetSelector(selector)
+			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": []string{"api-fallback-never-retry-session"}}}
+			req := cliproxyexecutor.Request{Model: apiFallbackModel}
+
+			if body, err := runFallbackPath(context.Background(), f.m, path, []string{"claude"}, req, opts); err != nil || body != "primary" {
+				t.Fatalf("binding request: body=%q err=%v", body, err)
+			}
+			f.m.SetRetryConfig(2, 0, 0)
+			f.primaryErr = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "subscription down"}
+			keyBlip := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "api key blip"}
+			f.apiErr = keyBlip
+			run := f.executors["claude"].run
+			f.executors["claude"].run = func(a *Auth, r cliproxyexecutor.Request, o cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				resp, err := run(a, r, o)
+				if a.AuthKind() == AuthKindAPIKey {
+					// Only the first API key attempt fails.
+					f.apiErr = nil
+				}
+				return resp, err
+			}
+			f.calls, f.ids = nil, nil
+			body, err := runFallbackPath(context.Background(), f.m, path, []string{"claude"}, req, opts)
+			if err != nil || body != "api" {
+				t.Fatalf("body=%q err=%v, want the retried API key's response", body, err)
+			}
+			if countKind(f.calls, AuthKindAPIKey) != 2 {
+				t.Fatalf("calls = %v, want two API key attempts", f.calls)
+			}
+		})
+	}
+}
+
 // When the API key cannot be selected the client gets the primary error with
 // its status and Retry-After.
 func TestAPIFallbackKeepsPrimaryErrorWhenKeyUnavailable(t *testing.T) {

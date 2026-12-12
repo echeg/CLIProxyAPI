@@ -177,16 +177,6 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModel(ctx context.
 	return base.ResolveAutoModelForRequest(ctx, modelName)
 }
 
-// responsesWebsocketResolvedModelName resolves "auto" without a request context,
-// so without a routing profile. Request paths use responsesWebsocketResolvedModel.
-func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModelName(modelName string) string {
-	if h != nil && h.BaseAPIHandler != nil {
-		return h.ResolveRequestedModelName(modelName)
-	}
-	var base *handlers.BaseAPIHandler
-	return base.ResolveRequestedModelName(modelName)
-}
-
 func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string]struct{}, string) {
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)

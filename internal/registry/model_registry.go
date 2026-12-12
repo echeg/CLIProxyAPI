@@ -2355,7 +2355,8 @@ func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, erro
 
 // ModelRoute is where credential selection runs a request for a listed model.
 type ModelRoute struct {
-	// Model is the request's model, with its suffix.
+	// Model is the request's model, with its suffix. Selection accepts a client
+	// of the routed providers that registers it, compared case-insensitively.
 	Model string
 	// ID is the registration routing matched for the request: its base model's,
 	// or the full suffixed name's when no provider registers the base model.
@@ -2400,8 +2401,8 @@ type ModelRouter func(modelID string) (ModelRoute, bool)
 // reported with it. A client without one (no auth manager reported it) is
 // judged by its registrations, onto each of which the auth manager projects the
 // credential's state for the model selection checks for it: its registration
-// of route.Model, compared case-insensitively, else of the base model it is
-// accepted for.
+// of route.Model, compared case-insensitively, else of the model it is
+// accepted for (its base model or its selection key's model).
 func (r *ModelRegistry) routedModelClients(route ModelRoute, acceptProvider func(provider string) bool) (registered, available bool) {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
@@ -2411,6 +2412,7 @@ func (r *ModelRegistry) routedModelClients(route ModelRoute, acceptProvider func
 		return false, false
 	}
 	now := r.now()
+	requested := strings.TrimSpace(route.Model)
 	for clientID, models := range r.clientModels {
 		provider, hasProvider := r.clientProviders[clientID]
 		if !hasProvider || registration.Providers[provider] <= 0 || (acceptProvider != nil && !acceptProvider(provider)) {
@@ -2420,7 +2422,7 @@ func (r *ModelRegistry) routedModelClients(route ModelRoute, acceptProvider func
 		hasSelectionKey = hasSelectionKey && selectionKey.Model != ""
 		acceptedIndex := slices.IndexFunc(models, func(id string) bool {
 			id = strings.TrimSpace(id)
-			return strings.EqualFold(id, route.BaseModel) || (hasSelectionKey && strings.EqualFold(id, selectionKey.Model))
+			return strings.EqualFold(id, route.BaseModel) || (requested != "" && strings.EqualFold(id, requested)) || (hasSelectionKey && strings.EqualFold(id, selectionKey.Model))
 		})
 		if acceptedIndex < 0 {
 			continue
@@ -2436,7 +2438,7 @@ func (r *ModelRegistry) routedModelClients(route ModelRoute, acceptProvider func
 		// so a registration "x(HIGH)" carries the state a request for "x(high)"
 		// is checked by, which the base registration "x" may not.
 		stateIndex := -1
-		if requested := strings.TrimSpace(route.Model); requested != "" {
+		if requested != "" {
 			stateIndex = slices.IndexFunc(models, func(id string) bool {
 				return strings.EqualFold(strings.TrimSpace(id), requested)
 			})
