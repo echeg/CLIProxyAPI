@@ -399,10 +399,39 @@ func cloneRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule)
 	return out
 }
 
+// codexClientVersionGateMatch identifies the Codex backend's client-version
+// gate. OpenAI rejects a model with HTTP 400 ("The '<model>' model is not
+// supported when using Codex with a ChatGPT account.") when the client's
+// Version header is older than the model's minimum. The rejection depends on
+// the request, not on the credential, so it must not cool down credentials.
+const codexClientVersionGateMatch = "when using Codex with a ChatGPT account"
+
+// builtinRequestScopedErrorRules returns the built-in rules for provider. They
+// are evaluated only after the auth's effective configured rules produce no
+// match. The returned slice is freshly allocated on each call.
+func builtinRequestScopedErrorRules(provider string) []internalconfig.RequestScopedErrorRule {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "codex":
+		return []internalconfig.RequestScopedErrorRule{{
+			Status: http.StatusBadRequest,
+			Match:  []string{codexClientVersionGateMatch},
+			Action: RequestScopedActionContinue,
+		}}
+	default:
+		return nil
+	}
+}
+
 // ResolveRequestScopedErrorRules extracts and deep-copies the effective
-// RequestScopedErrorRule list for an auth and config snapshot.
+// RequestScopedErrorRule list for an auth and config snapshot, followed by
+// the provider's built-in rules so first-match evaluation keeps configured
+// rules ahead of them.
 func ResolveRequestScopedErrorRules(auth *Auth, cfg *internalconfig.Config) []internalconfig.RequestScopedErrorRule {
-	return cloneRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg))
+	rules := cloneRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg))
+	if auth == nil {
+		return rules
+	}
+	return append(rules, builtinRequestScopedErrorRules(auth.Provider)...)
 }
 
 // MatchRequestScopedErrorRules evaluates an error against a pre-resolved rule list.
@@ -601,7 +630,13 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {
 		return "", false
 	}
-	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	if action, ok := MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err); ok {
+		return action, true
+	}
+	if auth == nil {
+		return "", false
+	}
+	return MatchRequestScopedErrorRules(builtinRequestScopedErrorRules(auth.Provider), err)
 }
 
 func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {

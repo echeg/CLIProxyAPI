@@ -88,10 +88,10 @@
 ## Implementation Steps
 
 ### Task 1: Built-in codex request-scoped rule
-- [ ] in `sdk/cliproxy/auth/conductor_request_scoped_errors.go`, add `builtinRequestScopedErrorRules(provider string) []internalconfig.RequestScopedErrorRule`, keyed by lowercased, trimmed provider. For `codex` it returns one rule: `{Status: 400, Match: []string{"when using Codex with a ChatGPT account"}, Action: RequestScopedActionContinue}`; for any other provider it returns nil. Keep the match string in a named constant with a comment explaining the client `Version` gate. Return a fresh slice or a clone so callers cannot mutate a shared value
-- [ ] change `matchRequestScopedErrorAction` (`:597`) so that it first evaluates the configured rules from `extractRequestScopedErrorRules` exactly as today. Only when they produce no match and `auth != nil`, it evaluates `builtinRequestScopedErrorRules(auth.Provider)` through `MatchRequestScopedErrorRules`. Keep the existing early returns for `IsUpstreamWebsocketTurnError` and `antigravityTargetRejectedError`
-- [ ] change `ResolveRequestScopedErrorRules` (`:404`) to return the cloned configured rules followed by the built-in rules for `auth.Provider`. That way the usage reporter (`internal/runtime/executor/helps/usage_helpers.go:165,270,856`) tags the gate 400 as `FailureRequestScopedCode` without a config rule. Never append to the slice returned by `extractRequestScopedErrorRules`, because it can be config-owned; append to the clone. A nil auth returns no built-ins
-- [ ] write table-driven unit tests for `MatchRequestScopedErrorAction` with the exact 2026-12-13 body:
+- [x] in `sdk/cliproxy/auth/conductor_request_scoped_errors.go`, add `builtinRequestScopedErrorRules(provider string) []internalconfig.RequestScopedErrorRule`, keyed by lowercased, trimmed provider. For `codex` it returns one rule: `{Status: 400, Match: []string{"when using Codex with a ChatGPT account"}, Action: RequestScopedActionContinue}`; for any other provider it returns nil. Keep the match string in a named constant with a comment explaining the client `Version` gate. Return a fresh slice or a clone so callers cannot mutate a shared value
+- [x] change `matchRequestScopedErrorAction` (`:597`) so that it first evaluates the configured rules from `extractRequestScopedErrorRules` exactly as today. Only when they produce no match and `auth != nil`, it evaluates `builtinRequestScopedErrorRules(auth.Provider)` through `MatchRequestScopedErrorRules`. Keep the existing early returns for `IsUpstreamWebsocketTurnError` and `antigravityTargetRejectedError`
+- [x] change `ResolveRequestScopedErrorRules` (`:404`) to return the cloned configured rules followed by the built-in rules for `auth.Provider`. That way the usage reporter (`internal/runtime/executor/helps/usage_helpers.go:165,270,856`) tags the gate 400 as `FailureRequestScopedCode` without a config rule. Never append to the slice returned by `extractRequestScopedErrorRules`, because it can be config-owned; append to the clone. A nil auth returns no built-ins
+- [x] write table-driven unit tests for `MatchRequestScopedErrorAction` with the exact 2026-12-13 body:
   - codex auth with `Attributes{"auth_kind":"oauth"}` and no config → `continue`;
   - codex API-key auth (`Attributes{"api_key":"k"}`) with no `CodexKey` rules → `continue`;
   - codex API-key auth whose `CodexKey[i].RequestScopedErrors` has a `stop` rule with the same substring → `stop`;
@@ -100,11 +100,11 @@
   - non-codex provider → no match;
   - status 404, or a 400 with a different body → no match;
   - nil auth → no match and no panic
-- [ ] write tests for `ResolveRequestScopedErrorRules`:
+- [x] write tests for `ResolveRequestScopedErrorRules`:
   - the configured rules come first and the built-in rule is last;
   - mutating the returned slice does not change `cfg.OAuthRequestScopedErrors`;
   - in `internal/runtime/executor/helps`, a codex auth with no config gets `usage.FailureRequestScopedCode` from the reporter's failure classification for the gate 400
-- [ ] run `go test ./sdk/cliproxy/auth/ -run 'RequestScoped' && go test ./internal/runtime/executor/helps/` - must pass before task 2
+- [x] run `go test ./sdk/cliproxy/auth/ -run 'RequestScoped' && go test ./internal/runtime/executor/helps/` - must pass before task 2
 
 ### Task 2: Conductor behavior tests for the client-version gate
 - [ ] add `sdk/cliproxy/auth/conductor_codex_client_version_gate_test.go` with two codex OAuth auths (`Attributes{"auth_kind":"oauth"}`) and model `gpt-6.3-astra`:
