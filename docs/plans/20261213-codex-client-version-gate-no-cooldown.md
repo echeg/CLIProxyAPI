@@ -107,23 +107,25 @@
 - [x] run `go test ./sdk/cliproxy/auth/ -run 'RequestScoped' && go test ./internal/runtime/executor/helps/` - must pass before task 2
 
 ### Task 2: Conductor behavior tests for the client-version gate
-- [ ] add `sdk/cliproxy/auth/conductor_codex_client_version_gate_test.go` with two codex OAuth auths (`Attributes{"auth_kind":"oauth"}`) and model `gpt-6.3-astra`:
+- [x] add `sdk/cliproxy/auth/conductor_codex_client_version_gate_test.go` with two codex OAuth auths (`Attributes{"auth_kind":"oauth"}`) and model `gpt-6.3-astra`:
   - register the model for both auth IDs in `registry.GetGlobalRegistry()`, and set `quotaCooldownDisabled.Store(false)`, both with `t.Cleanup`, as the existing request-scoped tests do;
   - failing credentials return `wrappedResponseBodyError{code: 400, body: <exact 2026-12-13 JSON>}`, whose `Error()` is generic, so the match must come from `ResponseBody()`
-- [ ] test (execute, failover): credential 1 returns the gate 400 and credential 2 succeeds:
+  - ⚠️ changed during implementation: the conductor fixtures return `Error()` = the body, like the codex executor's `statusErr`. With a generic `Error()`, `resultErrorFromError` never classifies the 400 as `model_not_found`, so no cooldown is armed even without the built-in rule, and the cooldown assertions pass vacuously. Matching from `ResponseBody()` alone stays covered by the Task 1 unit tests. With the built-in rule disabled, every behavior test except config precedence fails with the ~12h cooldown
+- [x] test (execute, failover): credential 1 returns the gate 400 and credential 2 succeeds:
   - the request succeeds on credential 2;
   - for credential 1, `GetByID(id1).ModelStates["gpt-6.3-astra"]` is nil or has zero `NextRetryAfter` and `Unavailable == false`;
   - the auth-level `Unavailable` is false
-- [ ] test (execute, all fail): both credentials return the gate 400:
+- [x] test (execute, all fail): both credentials return the gate 400:
   - check the returned error with `errors.As` against `interface{ StatusCode() int }` and `interface{ ResponseBody() []byte }`, expecting status 400 and the original body, and check that `IsRequestScopedContinueError(err)` is true;
   - neither credential has a model cooldown
-- [ ] test (config precedence): call `m.SetConfig` with `oauth-request-scoped-errors.codex` set to a `stop` rule with the same substring. Only credential 1 is attempted, the gate 400 is returned, and credential 1 is not cooled
-- [ ] test (stream, direct error): `ExecuteStream` returns `(nil, gate400)` for credential 1 and a stream for credential 2 (`conductor_stream.go:1222` path):
+- [x] test (config precedence): call `m.SetConfig` with `oauth-request-scoped-errors.codex` set to a `stop` rule with the same substring. Only credential 1 is attempted, the gate 400 is returned, and credential 1 is not cooled
+- [x] test (stream, direct error): `ExecuteStream` returns `(nil, gate400)` for credential 1 and a stream for credential 2 (`conductor_stream.go:1222` path):
   - failover case: credential 2 is attempted, the stream succeeds, credential 1 has no model cooldown;
   - all-fail variant: the gate 400 is surfaced and neither credential is cooled
-- [ ] test (stream, first-chunk error): credential 1 returns a stream whose first chunk is `{Err: gate400}` (bootstrap path, `conductor_stream.go:1349`). Assert the same failover and all-fail expectations as the direct-error stream test
-- [ ] confirm `sdk/cliproxy/auth/codex_model_not_found_cooldown_test.go` passes unchanged. It is the regression guard: a different `model_not_found` body still yields `Unavailable`, `LastError.Code == "model_not_found"` and a ~12h `NextRetryAfter`
-- [ ] run `go test ./sdk/cliproxy/auth/...` - must pass before task 3
+- [x] test (stream, first-chunk error): credential 1 returns a stream whose first chunk is `{Err: gate400}` (bootstrap path, `conductor_stream.go:1349`). Assert the same failover and all-fail expectations as the direct-error stream test
+  - note: in the all-fail case the public `ExecuteStream` (`provider_fallback.go:480`) returns the bootstrap failure as an error stream (`streamErrorResult`) with a nil error, so the test reads the gate 400 from the first chunk
+- [x] confirm `sdk/cliproxy/auth/codex_model_not_found_cooldown_test.go` passes unchanged. It is the regression guard: a different `model_not_found` body still yields `Unavailable`, `LastError.Code == "model_not_found"` and a ~12h `NextRetryAfter`
+- [x] run `go test ./sdk/cliproxy/auth/...` - must pass before task 3
 
 ### Task 3: Verify acceptance criteria
 - [ ] verify success criteria:
