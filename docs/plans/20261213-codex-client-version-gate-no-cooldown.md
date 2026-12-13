@@ -142,8 +142,8 @@
   - note: golangci-lint is not configured for this project: there is no `.golangci*` file, it is not in CI or the Makefile, and AGENTS.md specifies `gofmt` + `go build`. A default-config run reports 102 issues (unused/staticcheck/errcheck/ineffassign), none of them in code this branch adds or changes. `gofmt -l` and `go vet` are clean on the touched packages
 
 ### Task 4: [Final] Update documentation
-- [ ] in `config.example.yaml`, in the OAuth provider request-scoped error rules section (~`:1438`), add a short comment: codex has a built-in `continue` rule for the client-version gate 400 ("when using Codex with a ChatGPT account"); it is evaluated only after the auth's effective configured rules produce no match
-- [ ] in `AGENTS.md`, add one clause to the `sdk/cliproxy/auth/` bullet (`:42`) naming the built-in codex rule and its precedence
+- [x] in `config.example.yaml`, in the OAuth provider request-scoped error rules section (~`:1438`), add a short comment: codex has a built-in `continue` rule for the client-version gate 400 ("when using Codex with a ChatGPT account"); it is evaluated only after the auth's effective configured rules produce no match
+- [x] in `AGENTS.md`, add one clause to the `sdk/cliproxy/auth/` bullet (`:42`) naming the built-in codex rule and its precedence
 
 ## Technical Details
 - **Rule resolution order** in `matchRequestScopedErrorAction`:

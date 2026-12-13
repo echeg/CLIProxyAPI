@@ -1436,6 +1436,11 @@ oauth:
   #     - "devin/swe-2-flash" # match Devin model IDs before aliases and auth prefixes
 
   # OAuth provider request-scoped error rules (custom error classification for OAuth credentials)
+  # Codex has a built-in "continue" rule for the client-version gate 400 (body contains
+  # "when using Codex with a ChatGPT account", sent when the client's Version header is older
+  # than the model's minimum): the next credential is tried and no cooldown is set. It applies
+  # to Codex OAuth and API-key credentials and is evaluated only after the credential's
+  # effective configured rules produce no match, so a configured rule always wins.
   # request-scoped-errors:
   #   vertex:
   #     - status: 400
