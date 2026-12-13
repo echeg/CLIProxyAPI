@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -2631,7 +2632,53 @@ func (s *SessionAffinitySelector) explicitAffinityBinding(sessionID, key, caller
 	return lookupExact()
 }
 
+// affinityBindingPeek is the binding a session ID resolves through, as
+// peekAffinityBinding reads it.
+type affinityBindingPeek struct {
+	sessionID, authID, provider string
+	aliases                     []string
+	crossAccount                bool
+	// exact marks the session ID's own exact-model binding, which Pick's lookup
+	// refreshes; Pick reads a latest selection without a refresh.
+	exact bool
+}
+
+// peekAffinityBinding is explicitAffinityBinding without a refresh, reading the bindings
+// live at at (SessionCache.readAt).
+func (s *SessionAffinitySelector) peekAffinityBinding(at time.Time, sessionID, key, callerScope string, agProviders map[string]struct{}, preferExactModel bool) (affinityBindingPeek, bool) {
+	lookupExact := func() (affinityBindingPeek, bool) {
+		canonical, aliases, authID, boundProvider, crossAccount, ok := s.cache.peekWithBindingProviderAt(key, at)
+		return affinityBindingPeek{sessionID: canonical, authID: authID, provider: boundProvider, aliases: aliases, crossAccount: crossAccount, exact: true}, ok
+	}
+	if preferExactModel {
+		if binding, ok := lookupExact(); ok {
+			return binding, true
+		}
+	}
+	if canonical, aliases, authID, boundProvider, crossAccount, ok := s.cache.latestSessionBindingWithProviderAt(at, sessionID, agProviders, callerScope); ok {
+		return affinityBindingPeek{sessionID: canonical, authID: authID, provider: boundProvider, aliases: aliases, crossAccount: crossAccount}, true
+	}
+	if preferExactModel {
+		return affinityBindingPeek{}, false
+	}
+	return lookupExact()
+}
+
 func (s *SessionAffinitySelector) ownSessionCrossAccountHistory(
+	canonicalID string,
+	aliasIDs []string,
+	pickedAuthID, provider string,
+	auths []*Auth,
+	agProviders map[string]struct{},
+	callerScopes ...string,
+) bool {
+	return s.ownSessionCrossAccountHistoryAt(time.Time{}, canonicalID, aliasIDs, pickedAuthID, provider, auths, agProviders, callerScopes...)
+}
+
+// ownSessionCrossAccountHistoryAt is ownSessionCrossAccountHistory reading the bindings
+// live at at (SessionCache.readAt).
+func (s *SessionAffinitySelector) ownSessionCrossAccountHistoryAt(
+	at time.Time,
 	canonicalID string,
 	aliasIDs []string,
 	pickedAuthID, provider string,
@@ -2666,7 +2713,7 @@ func (s *SessionAffinitySelector) ownSessionCrossAccountHistory(
 	if len(providers) == 0 {
 		return false
 	}
-	if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithState(canonicalID, providers, callerScopes...); okOwn {
+	if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithStateAt(at, canonicalID, providers, callerScopes...); okOwn {
 		if ownXA || (pickedAuthID != "" && ownAuthID != "" && ownAuthID != pickedAuthID) {
 			return true
 		}
@@ -2679,7 +2726,7 @@ func (s *SessionAffinitySelector) ownSessionCrossAccountHistory(
 			!cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, canonicalID) {
 			continue
 		}
-		if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithState(aliasID, providers, callerScopes...); okOwn {
+		if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithStateAt(at, aliasID, providers, callerScopes...); okOwn {
 			if ownXA || (pickedAuthID != "" && ownAuthID != "" && ownAuthID != pickedAuthID) {
 				return true
 			}
@@ -3382,9 +3429,32 @@ func sessionMetadataString(metadata map[string]any, key string) string {
 	return strings.TrimSpace(value)
 }
 
+// selectorProbeContextKey marks a Pick that only probes where a request would run
+// (Manager.keepaliveHasTarget), so it logs no selection.
+type selectorProbeContextKey struct{}
+
+// withSelectorProbe marks ctx as a probing Pick.
+func withSelectorProbe(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, selectorProbeContextKey{}, true)
+}
+
+// silentSelectorLog discards everything; a probing Pick logs through it.
+var silentSelectorLog = func() *log.Entry {
+	logger := log.New()
+	logger.SetOutput(io.Discard)
+	logger.SetLevel(log.PanicLevel)
+	return log.NewEntry(logger)
+}()
+
 func selectorLogEntry(ctx context.Context) *log.Entry {
 	if ctx == nil {
 		return log.NewEntry(log.StandardLogger())
+	}
+	if probe, _ := ctx.Value(selectorProbeContextKey{}).(bool); probe {
+		return silentSelectorLog
 	}
 	if reqID := logging.GetRequestID(ctx); reqID != "" {
 		return log.WithField("request_id", reqID)
@@ -3542,70 +3612,396 @@ func (s *SessionAffinitySelector) InvalidateSession(sessionID string) SessionAff
 	return res
 }
 
-// boundCandidate returns the credential among auths that Pick would resolve the request to
-// through an existing binding once that credential becomes available, or nil. It mirrors
-// Pick's lookup order without selecting or creating a binding.
-func (s *SessionAffinitySelector) boundCandidate(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) *Auth {
-	if s == nil {
-		return nil
+// boundCandidateFor returns the credential among available that Pick, given available as
+// its candidates (the credentials available at that moment), serves the request on
+// through an existing binding, or nil. Which binding Pick resolves the session through
+// depends on those candidates: pickLCP picks its namespaces by their providers
+// (effectiveLCPProvider), so with only Antigravity credentials available it reads the
+// Antigravity namespace alone; Pick reads the Antigravity selection of a session (the
+// latest selection of an explicit session, or the LCP namespace that spans models) only
+// while an Antigravity credential is among them; a guardian subagent inherits its
+// parent's latest selection on their providers; and Pick serves only a credential that
+// the weighted candidates keep (availabilityCandidates). It mirrors Pick's lookup order
+// without selecting, creating, or refreshing a binding. A routing profile with session
+// affinity off reads no binding, and neither does a token count, which Pick serves as a
+// new selection, so neither has a bound candidate.
+func (s *SessionAffinitySelector) boundCandidateFor(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, available []*Auth) *Auth {
+	return s.boundCandidateWith(ctx, provider, model, newSessionLookup(opts), available)
+}
+
+// sessionLookup is a request's session identity as Pick resolves its bindings by: its
+// explicit session IDs and aliases, the session IDs Pick falls back to, and the LCP
+// fingerprints of its conversation. It is extracted once, so the read-only mirrors of
+// Pick's lookup (boundCandidateWith, crossAccountPinnedWith) run against changing
+// candidates without parsing the request again (replaySessionRecovery).
+type sessionLookup struct {
+	opts cliproxyexecutor.Options
+	// metadata is a copy of opts.Metadata, which session ID extraction annotates.
+	metadata              map[string]any
+	explicitID            string
+	explicitAliasIDs      []string
+	primaryID, fallbackID string
+	// The LCP fingerprints are prepared on first use (lcpFingerprints).
+	lcpPrepared                    bool
+	fingerprints, tailFingerprints []string
+	minPrefixLength                int
+	envDigest                      string
+	// Whether the payload is an Antigravity keepalive is checked on first use
+	// (keepalivePayload).
+	keepaliveChecked, keepalive bool
+	// at is the moment the mirrors read the session cache's bindings as of
+	// (SessionCache.readAt): zero reads them as they are now, a later moment as they will
+	// be then if nothing refreshes them. The LCP matcher is read as it is now.
+	at time.Time
+}
+
+// newSessionLookup extracts the session identity of the request in opts.
+func newSessionLookup(opts cliproxyexecutor.Options) *sessionLookup {
+	lookup := &sessionLookup{opts: opts, metadata: maps.Clone(opts.Metadata)}
+	var explicitFallbackID string
+	lookup.explicitID, explicitFallbackID, lookup.explicitAliasIDs = extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, lookup.metadata)
+	lookup.primaryID, lookup.fallbackID = lookup.explicitID, explicitFallbackID
+	if lookup.primaryID == "" {
+		lookup.primaryID, lookup.fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, lookup.metadata)
 	}
-	candidate := func(authID string) *Auth {
+	return lookup
+}
+
+// lcpFingerprints reports whether the request's conversation has fingerprints the LCP
+// matcher can look up, preparing them on first use.
+func (l *sessionLookup) lcpFingerprints(matcher *cliproxysession.MerklePrefixMatcher) bool {
+	if !l.lcpPrepared {
+		l.lcpPrepared = true
+		if turns := cliproxysession.ExtractCanonicalTurns(l.opts.SourceFormat, l.opts.OriginalRequest); len(turns) > 0 {
+			l.fingerprints, l.minPrefixLength, l.tailFingerprints, l.envDigest = matcher.PrepareExt(turns)
+		}
+	}
+	return len(l.fingerprints) > 0 && l.minPrefixLength > 0 && l.minPrefixLength <= len(l.fingerprints)
+}
+
+// keepalivePayload reports whether the request's payload is an Antigravity prompt-cache
+// keepalive, scanning it once.
+func (l *sessionLookup) keepalivePayload() bool {
+	if !l.keepaliveChecked {
+		l.keepaliveChecked = true
+		l.keepalive = cliproxysession.IsAntigravityPromptCacheKeepalivePayload(l.opts.OriginalRequest)
+	}
+	return l.keepalive
+}
+
+// isKeepalive is isAntigravityPromptCacheKeepalive for Pick's candidates auths, which
+// scans the payload only when the request is marked as a keepalive or an Antigravity
+// credential is among auths, and then once.
+func (l *sessionLookup) isKeepalive(provider string, auths []*Auth) bool {
+	if !isAntigravityKeepaliveMarked(l.opts.Metadata) {
+		if _, isAG := antigravityAffinityProviders(provider, auths); !isAG {
+			return false
+		}
+	}
+	return l.keepalivePayload()
+}
+
+// bindingsExpiry returns when each binding Pick may resolve the session in lookup
+// through, given candidates among auths, expires if nothing refreshes it (expiries), and
+// the last of those (horizon), or a zero time when the session has none: its exact-model
+// bindings and the bindings of other models Pick reads
+// (SessionCache.sessionBindingsExpiries). Pick reads those only through a latest
+// selection: the Antigravity one while an Antigravity credential is among its
+// candidates, and a guardian subagent's parent one on the providers of its candidates.
+// The LCP matcher does not report when a binding of its expires, so for a session it may
+// resolve, the horizon is a full TTL from now, which no binding written so far outlives.
+func (s *SessionAffinitySelector) bindingsExpiry(provider, model string, lookup *sessionLookup, auths []*Auth) (horizon time.Time, expiries []time.Time) {
+	if s == nil || s.cache == nil || lookup == nil {
+		return time.Time{}, nil
+	}
+	modelKey := canonicalModelKey(model)
+	callerScope := sessionMetadataString(lookup.metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	var sessionIDs, keys []string
+	for _, rawID := range append([]string{lookup.primaryID, lookup.fallbackID}, lookup.explicitAliasIDs...) {
+		if sessionID := cliproxysession.BoundSessionIdentity(rawID); sessionID != "" && !slices.Contains(sessionIDs, sessionID) {
+			sessionIDs = append(sessionIDs, sessionID)
+			keys = append(keys, sessionAffinityCacheKey(provider, sessionID, modelKey, callerScope))
+		}
+	}
+	latestProviders, _ := antigravityAffinityProviders(provider, auths)
+	primaryID, fallbackID := cliproxysession.BoundSessionIdentity(lookup.primaryID), cliproxysession.BoundSessionIdentity(lookup.fallbackID)
+	isFork, _ := lookup.metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if s.subagentAffinity && !isFork && fallbackID != "" && fallbackID != primaryID && isSubagentSession(primaryID, fallbackID) && isGuardianRequest(lookup.opts.Headers) {
+		if latestProviders == nil {
+			latestProviders = make(map[string]struct{})
+		}
 		for _, auth := range auths {
+			authProvider := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+			if authProvider == "" {
+				authProvider = canonicalSchedulingProvider(provider)
+			}
+			latestProviders[authProvider] = struct{}{}
+		}
+	}
+	expiries = s.cache.sessionBindingsExpiries(keys, sessionIDs, callerScope, latestProviders)
+	for _, expiry := range expiries {
+		if expiry.After(horizon) {
+			horizon = expiry
+		}
+	}
+	if lookup.explicitID == "" && s.matcher != nil && lookup.lcpFingerprints(s.matcher) {
+		if lcpHorizon := s.refreshedBindingExpiry(); lcpHorizon.After(horizon) {
+			horizon = lcpHorizon
+		}
+	}
+	return horizon, expiries
+}
+
+// refreshedBindingExpiry returns when a binding that Pick refreshes now expires.
+func (s *SessionAffinitySelector) refreshedBindingExpiry() time.Time {
+	if s == nil || s.cache == nil {
+		return time.Time{}
+	}
+	return s.cache.now().Add(s.cache.ttl)
+}
+
+// boundCandidateWith is boundCandidateFor on a session identity extracted beforehand.
+func (s *SessionAffinitySelector) boundCandidateWith(ctx context.Context, provider, model string, lookup *sessionLookup, available []*Auth) *Auth {
+	bound, _, _ := s.boundBindingWith(ctx, provider, model, lookup, available)
+	return bound
+}
+
+// boundBindingWith returns boundCandidateWith's credential, or, when the binding Pick
+// resolves the session through names a credential outside the servable candidates,
+// that credential as heldID: Pick holds the session there under rebind-never, which
+// it does for the session's own binding, an alias's, an LCP match other than a fork,
+// and a fallback binding of a session that is neither a fork nor a subagent. refreshed
+// reports that the binding is the exact-model one of the session's own ID or an alias,
+// which Pick's lookup refreshes, whether it serves the session or not. It reads the
+// session cache as of lookup.at.
+func (s *SessionAffinitySelector) boundBindingWith(ctx context.Context, provider, model string, lookup *sessionLookup, available []*Auth) (bound *Auth, heldID string, refreshed bool) {
+	if s == nil || lookup == nil || sessionAffinityOff(ctx) || isCountTokensOperationMetadata(lookup.opts.Metadata) {
+		return nil, "", false
+	}
+	servable := s.availabilityCandidates(ctx, provider, available)
+	candidate := func(authID string) *Auth {
+		for _, auth := range servable {
 			if auth != nil && auth.ID == authID {
 				return auth
 			}
 		}
 		return nil
 	}
-	// Session ID extraction annotates metadata, so it works on a copy.
-	metadata := maps.Clone(opts.Metadata)
-	explicitID, explicitFallbackID := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, metadata)
-	if explicitID == "" && s.matcher != nil {
-		if namespace := lcpAffinityNamespace(provider, model, metadata); namespace != "" {
-			if turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest); len(turns) > 0 {
-				fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
-				if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
-					match, ok := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
-					if !ok {
-						return nil
+	// resolved is the outcome of a binding to authID that holds the session.
+	resolved := func(authID string) (*Auth, string) {
+		if auth := candidate(authID); auth != nil {
+			return auth, ""
+		}
+		return nil, authID
+	}
+	preferExact := s.hasPerModelRebindNever()
+	metadata := lookup.metadata
+	if lookup.explicitID == "" && s.matcher != nil {
+		// Like pickLCP, which checks Pick's candidates as they are, before the weighted filter.
+		lcpProvider := effectiveLCPProvider(provider, available)
+		if namespace := s.lcpNamespaceForProvider(lcpProvider, model, metadata); namespace != "" && lookup.lcpFingerprints(s.matcher) {
+			// A peek leaves the group's expiry and access number alone, which Pick uses to
+			// break ties between namespaces.
+			peek := func(ns string) (cliproxysession.MerklePrefixMatch, bool) {
+				return s.matcher.PeekFingerprintsWithContext(ns, lookup.fingerprints, lookup.tailFingerprints, lookup.envDigest, lookup.minPrefixLength)
+			}
+			match, ok := peek(namespace)
+			if lcpProvider == "mixed" || (preferExact && lcpProvider == "antigravity") {
+				if _, hasAG := antigravityAffinityProviders(provider, available); hasAG {
+					if agNamespace := lcpAffinityNamespace("antigravity", model, metadata); agNamespace != "" && agNamespace != namespace {
+						// pickLCP prefers the Antigravity match as it does: only on a miss
+						// under rebind-on-models, otherwise by preferAntigravityLCPMatch.
+						if agMatch, okAG := peek(agNamespace); okAG && (!ok || (!preferExact && preferAntigravityLCPMatch(match, agMatch))) {
+							match, ok = agMatch, true
+						}
 					}
-					return candidate(match.AuthID)
 				}
 			}
+			if !ok {
+				return nil, "", false
+			}
+			if match.IsFork {
+				return candidate(match.AuthID), "", false
+			}
+			bound, heldID = resolved(match.AuthID)
+			return bound, heldID, false
 		}
 	}
 
-	primaryID, fallbackID := explicitID, explicitFallbackID
-	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, metadata)
-	}
+	primaryID, fallbackID := lookup.primaryID, lookup.fallbackID
 	if primaryID == "" || s.cache == nil {
-		return nil
+		return nil, "", false
 	}
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	if fallbackID != "" {
+		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	}
+	var aliasIDs []string
+	for _, rawAlias := range lookup.explicitAliasIDs {
+		if bounded := cliproxysession.BoundSessionIdentity(rawAlias); bounded != "" && bounded != primaryID && bounded != fallbackID {
+			aliasIDs = mergeSessionAliases(aliasIDs, bounded)
+		}
+	}
 	modelKey := canonicalModelKey(model)
 	callerScope := sessionMetadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
-	// Pick reselects immediately when the primary binding points outside the candidates, so
-	// the fallback binding is consulted only on a primary cache miss.
-	if authID, ok := s.cache.Get(sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)); ok {
-		return candidate(authID)
-	}
-	if fallbackID == "" {
-		return nil
-	}
-	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	if fallbackID == primaryID {
-		return nil
-	}
 	isFork, _ := metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-	if !isFork && isSubagentSession(primaryID, fallbackID) && !s.subagentAffinity {
-		return nil
+	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
+	// Pick checks for an Antigravity credential among the weighted candidates.
+	agProviders, _ := antigravityAffinityProviders(provider, servable)
+	// Like Pick, each session ID resolves through its exact-model binding or, with
+	// agProviders set, its Antigravity latest selection (explicitAffinityBinding), read
+	// without a refresh.
+	boundAuthOf := func(sessionID string) (affinityBindingPeek, bool) {
+		return s.peekAffinityBinding(lookup.at, sessionID, sessionAffinityCacheKey(provider, sessionID, modelKey, callerScope), callerScope, agProviders, preferExact)
 	}
-	authID, ok := s.cache.Get(sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope))
-	if !ok {
-		return nil
+	// Pick reselects immediately when the primary binding points outside the candidates,
+	// so the alias and fallback bindings are consulted only on a primary cache miss, and
+	// the fallback binding only when no alias is bound. Pick looks the session's own ID
+	// and its aliases up with a refresh, its fallback ID without one.
+	if binding, ok := boundAuthOf(primaryID); ok {
+		bound, heldID = resolved(binding.authID)
+		return bound, heldID, binding.exact
 	}
-	return candidate(authID)
+	for _, aliasID := range aliasIDs {
+		if binding, ok := boundAuthOf(aliasID); ok {
+			bound, heldID = resolved(binding.authID)
+			return bound, heldID, binding.exact
+		}
+	}
+	if fallbackID == "" || fallbackID == primaryID || (isSubagent && !s.subagentAffinity) {
+		return nil, "", false
+	}
+	if isSubagent && isGuardianRequest(lookup.opts.Headers) {
+		// A guardian inherits its parent's latest selection on the providers of Pick's
+		// candidates, made for any model; an unavailable one leaves the fallback binding.
+		schedulingProvider := canonicalSchedulingProvider(provider)
+		providers := make(map[string]struct{})
+		for _, auth := range servable {
+			authProvider := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+			if authProvider == "" {
+				authProvider = schedulingProvider
+			}
+			if schedulingProvider == "mixed" || authProvider == schedulingProvider {
+				providers[authProvider] = struct{}{}
+			}
+		}
+		if parent := candidate(s.cache.latestSessionAuthAt(lookup.at, fallbackID, providers, callerScope)); parent != nil {
+			return parent, "", false
+		}
+	}
+	if binding, ok := boundAuthOf(fallbackID); ok {
+		if isSubagent || isFork {
+			return candidate(binding.authID), "", false
+		}
+		bound, heldID = resolved(binding.authID)
+		return bound, heldID, false
+	}
+	if isSubagent && agProviders != nil {
+		// An Antigravity subagent falls back to its parent's affinity group.
+		return candidate(s.cache.latestParentAffinityAuthAt(lookup.at, fallbackID, agProviders, callerScope)), "", false
+	}
+	return nil, "", false
+}
+
+// crossAccountPinned reports whether Pick, given auths as its candidates, holds the
+// request on the binding it resolves the session to first, and returns that binding's
+// credential: an Antigravity binding whose session already failed over across accounts,
+// which Pick serves while its credential is available and otherwise refuses to move (the
+// Antigravity cross-account pin). It is a read-only mirror of Pick's lookup. A request
+// the LCP matcher serves, a keepalive, a token count, and a profile with session
+// affinity off are never held there.
+func (s *SessionAffinitySelector) crossAccountPinned(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (string, bool) {
+	return s.crossAccountPinnedWith(ctx, provider, model, newSessionLookup(opts), auths)
+}
+
+// crossAccountPinnedWith is crossAccountPinned on a session identity extracted
+// beforehand, reading the session cache as of lookup.at.
+func (s *SessionAffinitySelector) crossAccountPinnedWith(ctx context.Context, provider, model string, lookup *sessionLookup, auths []*Auth) (string, bool) {
+	if s == nil || s.cache == nil || lookup == nil || sessionAffinityOff(ctx) || isCountTokensOperationMetadata(lookup.opts.Metadata) {
+		return "", false
+	}
+	candidates := s.availabilityCandidates(ctx, provider, auths)
+	agProviders, isAG := antigravityAffinityProviders(provider, candidates)
+	if !isAG || lookup.isKeepalive(provider, auths) {
+		return "", false
+	}
+	metadata := lookup.metadata
+	if lookup.explicitID == "" && s.matcher != nil {
+		// pickLCP serves every request it can fingerprint, without the pin.
+		if namespace := s.lcpNamespaceForProvider(effectiveLCPProvider(provider, auths), model, metadata); namespace != "" && lookup.lcpFingerprints(s.matcher) {
+			return "", false
+		}
+	}
+	primaryID, fallbackID := lookup.primaryID, lookup.fallbackID
+	if primaryID == "" {
+		return "", false
+	}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	if fallbackID != "" {
+		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	}
+	var aliasIDs []string
+	for _, rawAlias := range lookup.explicitAliasIDs {
+		if bounded := cliproxysession.BoundSessionIdentity(rawAlias); bounded != "" && bounded != primaryID && bounded != fallbackID {
+			aliasIDs = mergeSessionAliases(aliasIDs, bounded)
+		}
+	}
+	modelKey := canonicalModelKey(model)
+	callerScope := sessionMetadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	preferExact := s.hasPerModelRebindNever()
+	key := func(sessionID string) string {
+		return sessionAffinityCacheKey(provider, sessionID, modelKey, callerScope)
+	}
+	pinned := func(authID string, crossAccount bool, boundProvider string) (string, bool) {
+		if crossAccount && isAntigravityBindingProvider(boundProvider) {
+			return authID, true
+		}
+		return "", false
+	}
+	// A binding matched through another session that is no verified alias of this one
+	// shares only its affinity (adoptCanonicalSessionID, isAliasAffinityOnlyMatch).
+	affinityOnly := func(matchedSessionID string) bool {
+		adopted := matchedSessionID != "" && matchedSessionID != primaryID && cliproxysession.IsVerifiedAntigravityFNVAlias(matchedSessionID, primaryID)
+		return isAliasAffinityOnlyMatch(adopted, matchedSessionID, primaryID)
+	}
+	if binding, ok := s.peekAffinityBinding(lookup.at, primaryID, key(primaryID), callerScope, agProviders, preferExact); ok {
+		crossAccount := binding.crossAccount
+		if slices.Contains(binding.aliases, primaryID) && affinityOnly(binding.sessionID) {
+			crossAccount = s.ownSessionCrossAccountHistoryAt(lookup.at, primaryID, aliasIDs, binding.authID, provider, candidates, agProviders, callerScope)
+		}
+		return pinned(binding.authID, crossAccount, binding.provider)
+	}
+	for _, aliasID := range aliasIDs {
+		if binding, ok := s.peekAffinityBinding(lookup.at, aliasID, key(aliasID), callerScope, agProviders, preferExact); ok {
+			if affinityOnly(binding.sessionID) {
+				return "", false
+			}
+			return pinned(binding.authID, binding.crossAccount, binding.provider)
+		}
+	}
+	// Pick pins neither a fork nor a subagent through its parent's binding.
+	isFork, _ := metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if fallbackID == "" || fallbackID == primaryID || isFork || isSubagentSession(primaryID, fallbackID) {
+		return "", false
+	}
+	var (
+		authID, boundProvider   string
+		crossAccount, aliasOnly bool
+		fallbackHit             bool
+	)
+	if preferExact {
+		authID, boundProvider, crossAccount, aliasOnly, fallbackHit = s.cache.peekWithAffinityOnlyAt(key(fallbackID), fallbackID, lookup.at)
+	}
+	if !fallbackHit {
+		_, _, authID, boundProvider, crossAccount, fallbackHit = s.cache.latestSessionBindingWithProviderAt(lookup.at, fallbackID, agProviders, callerScope)
+	}
+	if !fallbackHit && !preferExact {
+		authID, boundProvider, crossAccount, aliasOnly, fallbackHit = s.cache.peekWithAffinityOnlyAt(key(fallbackID), fallbackID, lookup.at)
+	}
+	if !fallbackHit || aliasOnly {
+		return "", false
+	}
+	return pinned(authID, crossAccount, boundProvider)
 }
 
 // ForgetAuth forwards permanent credential removal to the fallback selector so
@@ -3671,39 +4067,71 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 	}
 
 	foundAuths := make(map[string]struct{})
-	var latestFound bool
+	// Like explicitAffinityBinding, each session candidate of each caller scope resolves
+	// through its exact-model binding or its Antigravity latest selection: the latest
+	// one first, or the exact one first while rebind-on-models is configured. The
+	// binding a candidate resolves through hides the other one of that candidate and
+	// scope only, so two candidates of one scope bound to different credentials stay
+	// ambiguous. An exact binding the filter drops (one of another provider on a mixed
+	// route) resolves nothing. A latest selection hides the LCP binding of its own
+	// caller scope, whichever binding resolves the scope, so the setting does not change
+	// what LCP adds.
+	preferExact := s.hasPerModelRebindNever()
+	resolvedKey := func(bounded, scope string) string { return bounded + "\x00" + scope }
+	exactResolved := make(map[string]struct{})
+	latestResolved := make(map[string]struct{})
+	latestScopes := make(map[string]struct{})
+	lookupExact := func() {
+		for _, candProvider := range providers {
+			for _, cand := range candidates {
+				bounded := cliproxysession.BoundSessionIdentity(cand)
+				for _, scope := range candidateScopes[bounded] {
+					if _, latest := latestResolved[resolvedKey(bounded, scope)]; latest {
+						continue
+					}
+					key := sessionAffinityCacheKey(candProvider, bounded, modelKey, scope)
+					if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
+						exactResolved[resolvedKey(bounded, scope)] = struct{}{}
+						foundAuths[authID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	if preferExact {
+		lookupExact()
+	}
 	if canonicalSchedulingProvider(provider) == "antigravity" || provider == "mixed" {
 		agProviders := map[string]struct{}{"antigravity": {}}
 		for _, cand := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(cand)
 			for _, scope := range candidateScopes[bounded] {
-				if authID := s.cache.latestSessionAuth(bounded, agProviders, scope); authID != "" {
-					latestFound = true
-					if authFilter == nil || authFilter(authID) {
-						foundAuths[authID] = struct{}{}
-					}
+				authID := s.cache.latestSessionAuth(bounded, agProviders, scope)
+				if authID == "" {
+					continue
+				}
+				latestResolved[resolvedKey(bounded, scope)] = struct{}{}
+				latestScopes[scope] = struct{}{}
+				if _, exact := exactResolved[resolvedKey(bounded, scope)]; exact {
+					continue
+				}
+				if authFilter == nil || authFilter(authID) {
+					foundAuths[authID] = struct{}{}
 				}
 			}
 		}
 	}
-	if !latestFound {
-		for _, candProvider := range providers {
-			for _, cand := range candidates {
-				bounded := cliproxysession.BoundSessionIdentity(cand)
-				for _, scope := range candidateScopes[bounded] {
-					key := sessionAffinityCacheKey(candProvider, bounded, modelKey, scope)
-					if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
-						foundAuths[authID] = struct{}{}
-					}
-				}
-			}
-		}
+	if !preferExact {
+		lookupExact()
 	}
 
-	if !latestFound && s.matcher != nil {
+	if s.matcher != nil {
 		for _, cand := range candidates {
 			if authIDs, ns, ok := s.matcher.LookupSession(cand); ok && len(authIDs) > 0 {
-				nsProvider, nsModel, _, okParse := parseLCPNamespace(ns)
+				nsProvider, nsModel, nsScope, okParse := parseLCPNamespace(ns)
+				if _, latest := latestScopes[nsScope]; latest || (!okParse && len(latestScopes) > 0) {
+					continue
+				}
 				matchesNS := true
 				if okParse {
 					reqProvider := canonicalLCPProvider(provider)

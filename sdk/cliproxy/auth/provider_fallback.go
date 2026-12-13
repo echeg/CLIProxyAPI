@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -30,9 +32,11 @@ type providerFallback struct {
 
 // providerFallbackFor resolves the fallback of the request's routing profile for
 // the first listed provider that has one, claude before codex. A pinned request
-// and a fallback leg never fall back, so fallbacks do not chain. A disabled
-// provider has no fallback, and a profile that disables Codex gets no
-// Claude -> Codex fallback.
+// and a fallback leg never fall back, so fallbacks do not chain. A request that
+// execution keeps on Antigravity (antigravityBoundRequest) counts as pinned, and
+// so does one the primary leg has already tied to its credentials
+// (ruledOutByPrimaryLeg). A disabled provider has no fallback, and a profile that
+// disables Codex gets no Claude -> Codex fallback.
 func (m *Manager) providerFallbackFor(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) providerFallback {
 	if !m.ClaudeFallbackSupported() || pinnedAuthIDFromMetadata(opts.Metadata) != "" || routingFallbackLeg(ctx) {
 		return providerFallback{}
@@ -42,6 +46,9 @@ func (m *Manager) providerFallbackFor(ctx context.Context, providers []string, r
 		return providerFallback{}
 	}
 	normalized := m.normalizeProviders(providers)
+	if antigravityBoundRequest(ctx, normalized, req, opts) {
+		return providerFallback{}
+	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	for _, provider := range []string{"claude", "codex"} {
 		policy := profile.providers.Codex
@@ -70,10 +77,113 @@ func (m *Manager) providerFallbackFor(ctx context.Context, providers []string, r
 		}
 		if fallback.target != "" {
 			fallback.provider = provider
+			if ruledOutByPrimaryLeg(ctx, fallback) {
+				return providerFallback{}
+			}
 			return fallback
 		}
 	}
 	return providerFallback{}
+}
+
+// legProvider is the provider the fallback leg runs on.
+func (f providerFallback) legProvider() string {
+	if f.target == config.ProviderFallbackCodex {
+		return "codex"
+	}
+	return f.provider
+}
+
+// antigravityBoundRequest reports whether execution keeps the request on
+// Antigravity whatever happens in the primary leg, which it does only while
+// antigravity is listed: a prompt-cache keepalive, which selection refuses
+// without a live binding rather than run it elsewhere (unboundKeepaliveError),
+// and an Antigravity continuationToken, which execution pins to its issuing
+// credential (withAntigravityContinuationAuth). A token count is neither a
+// keepalive nor pinned to a continuation, so it is never bound here; once it
+// tried an Antigravity credential, the shared tracker holds it
+// (ruledOutByPrimaryLeg).
+func antigravityBoundRequest(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	if !hasAntigravityProvider(providers) || isCountRequest(ctx) {
+		return false
+	}
+	for _, payload := range [][]byte{req.Payload, opts.OriginalRequest} {
+		if cliproxysession.IsAntigravityPromptCacheKeepalivePayload(payload) ||
+			cliproxysession.ExtractAntigravityContinuationTokenFromRequest(payload) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ruledOutByPrimaryLeg reports whether what the primary leg did so far rules the
+// fallback out: execution tied the request to one credential (recordCredentialPin),
+// or upstream's Antigravity credential tracker, which both legs share, would
+// refuse a credential of the leg's provider, because an Antigravity credential
+// was tried with credential-bound or signed request material. The tracker check
+// is the one every attempt runs, made read-only for a credential of the leg's
+// provider. After the primary leg ran, a session an Antigravity cross-account
+// binding holds rules the fallback out too (sessionCrossAccountPinned); that check
+// reads the bindings the leg's results left, so it runs only after the leg.
+func ruledOutByPrimaryLeg(ctx context.Context, fallback providerFallback) bool {
+	if credentialPinned(ctx) {
+		return true
+	}
+	legProvider := fallback.legProvider()
+	return verifyAntigravityRequestCredential(ctx, legProvider, &Auth{Provider: legProvider}, false) != nil
+}
+
+// withContinuationOwner pins the request to the credential of a listed provider
+// that owns its continuation, as the primary leg does (withContinuationAuth). A
+// fallback in mode always skips the primary leg, so the wrapper resolves the owner
+// itself, once, and hands the pin to the primary leg, which then keeps it. Only the
+// pin is carried over; the primary leg enriches the request again.
+func (m *Manager) withContinuationOwner(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Options, bool, error) {
+	enrichedReq, enrichedOpts := cliproxysession.Enrich(req, opts)
+	ownerOpts, errOwner := m.withContinuationAuth(ctx, m.normalizeProviders(providers), enrichedReq, enrichedOpts)
+	if errOwner != nil {
+		return opts, false, errOwner
+	}
+	owner := pinnedAuthIDFromMetadata(ownerOpts.Metadata)
+	if owner == "" {
+		return opts, false, nil
+	}
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
+	return opts, true, nil
+}
+
+// credentialPinKey carries the record of a credential pin that the primary leg
+// sets after the fallback wrapper has resolved the fallback.
+type credentialPinKey struct{}
+
+func withCredentialPinRecord(ctx context.Context) context.Context {
+	return context.WithValue(ctx, credentialPinKey{}, new(atomic.Bool))
+}
+
+// recordCredentialPin notes that execution tied the request to one credential,
+// which no other credential may serve instead: the owner of its continuation
+// (withContinuationAuth).
+func recordCredentialPin(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if pinned, ok := ctx.Value(credentialPinKey{}).(*atomic.Bool); ok {
+		pinned.Store(true)
+	}
+}
+
+func credentialPinned(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	pinned, ok := ctx.Value(credentialPinKey{}).(*atomic.Bool)
+	return ok && pinned.Load()
+}
+
+// isCountRequest reports whether ctx belongs to a token count (ExecuteCount).
+func isCountRequest(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(countRequestContextKey{}) == true
 }
 
 // codexFallbackFor resolves the Claude -> Codex fallback: the mapped Codex model
@@ -121,10 +231,11 @@ func shouldFallbackProvider(err error) bool {
 
 // A completed credential round already tried the available primary pool (up to
 // max-retry-credentials). Prefer the fallback, of either target, to sleeping for
-// a primary cooldown.
+// a primary cooldown, unless the round left the session held by an Antigravity
+// cross-account binding, which the fallback may not serve either.
 func (m *Manager) hasProviderFallbackAfterError(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, err error) bool {
 	fallback := m.providerFallbackFor(ctx, providers, req, opts)
-	return fallback.mode == "auto" && fallback.target != "" && shouldFallbackProvider(err)
+	return fallback.mode == "auto" && fallback.target != "" && shouldFallbackProvider(err) && !m.sessionCrossAccountPinned(ctx, providers, req, opts)
 }
 
 // apiFallbackProfile derives the profile of the API fallback leg: provider in
@@ -219,13 +330,32 @@ func executeWithProviderFallback[T any](m *Manager, ctx context.Context, provide
 		var zero T
 		return zero, errDisabled
 	}
+	// Both legs share upstream's Antigravity credential tracker, so the fallback
+	// leg is held to the replay rules of the credentials the primary leg tried, and
+	// the primary leg records a credential pin it sets.
+	ctx = withCredentialPinRecord(withAntigravityRequestCredentialTracking(ctx, req, opts))
 	fallback := m.providerFallbackFor(ctx, providers, req, opts)
+	if fallback.mode == "always" && fallback.target != "" {
+		// Mode always skips the primary leg, where a continuation is pinned to its
+		// owner. One lookup decides: a continuation with an owner runs on it in the
+		// primary leg, which keeps this pin, without a fallback; the lookup's error
+		// is the one the primary leg would return.
+		pinnedOpts, owned, errOwner := m.withContinuationOwner(ctx, providers, req, opts)
+		if errOwner != nil {
+			var zero T
+			return zero, unwrapRequestStopError(errOwner)
+		}
+		if owned {
+			opts = pinnedOpts
+			fallback = providerFallback{}
+		}
+	}
 	var primaryErr error
 	if fallback.mode != "always" || fallback.target == "" {
 		result, errPrimary := execute(ctx, providers, req, opts)
 		// The private paths keep the request-stop marker so a matched stop rule
 		// blocks the fallback; strip it once the decision is made.
-		shouldFallback := fallback.target != "" && shouldFallbackProvider(errPrimary)
+		shouldFallback := fallback.target != "" && shouldFallbackProvider(errPrimary) && !ruledOutByPrimaryLeg(ctx, fallback) && !m.sessionCrossAccountPinned(ctx, providers, req, opts)
 		errPrimary = unwrapRequestStopError(errPrimary)
 		if !shouldFallback || (ctx != nil && ctx.Err() != nil) {
 			return result, errPrimary
@@ -263,9 +393,10 @@ func executeWithProviderFallback[T any](m *Manager, ctx context.Context, provide
 		result, errFallback = execute(withRoutingFallbackLeg(withRequiredAuthKind(ctx, AuthKindOAuth), fallback.target), []string{"codex"}, req, opts)
 	}
 	errFallback = unwrapRequestStopError(errFallback)
-	if primaryErr != nil && isFallbackSelectionError(errFallback) {
-		// The fallback leg had no usable credential, so the primary failure (with its
-		// status and Retry-After) is the more useful answer for the client.
+	if primaryErr != nil && (isFallbackSelectionError(errFallback) || isAntigravityCredentialReplayError(errFallback)) {
+		// The fallback leg had no usable credential, or the shared tracker refused to
+		// replay the request on it, so the primary failure (with its status and
+		// Retry-After) is the more useful answer for the client.
 		var zero T
 		return zero, primaryErr
 	}
@@ -300,6 +431,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = contextWithInFlightScope(m.ensureRoutingProfile(ctx), scope)
+	// The fallback decision sees the count marker too: a count is never
+	// Antigravity-bound (antigravityBoundRequest).
+	ctx = context.WithValue(ctx, countRequestContextKey{}, true)
 	return executeWithProviderFallback(m, ctx, providers, req, opts, m.executeCount)
 }
 

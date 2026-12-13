@@ -314,13 +314,29 @@ func (c *SessionCache) PeekWithBinding(sessionID string) (string, []string, stri
 }
 
 func (c *SessionCache) peekWithBindingProvider(sessionID string) (string, []string, string, string, bool, bool) {
+	return c.peekWithBindingProviderAt(sessionID, time.Time{})
+}
+
+// readAt returns the moment a read-only lookup judges bindings live at: at, or the
+// cache's now when at is zero. A later at reads the bindings as they will be then if
+// nothing refreshes them.
+func (c *SessionCache) readAt(at time.Time) time.Time {
+	if at.IsZero() {
+		return c.now()
+	}
+	return at
+}
+
+// peekWithBindingProviderAt is peekWithBindingProvider reading the bindings live at at
+// (readAt).
+func (c *SessionCache) peekWithBindingProviderAt(sessionID string, at time.Time) (string, []string, string, string, bool, bool) {
 	if c == nil || sessionID == "" {
 		return "", nil, "", "", false, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry, ok := c.entries[sessionID]
-	if !ok || !c.now().Before(entry.expiresAt) {
+	if !ok || !c.readAt(at).Before(entry.expiresAt) {
 		return "", nil, "", "", false, false
 	}
 	var aliasIDs []string
@@ -388,16 +404,23 @@ func isBindingAffinityOnlyAlias(binding *sessionBinding, sessionID string) bool 
 // querySessionID is recorded as an affinity-only alias on the matched binding,
 // strictly read-only under RLock without mutating TTL, eviction order, or expired entries.
 func (c *SessionCache) peekWithAffinityOnly(cacheKey, querySessionID string) (string, bool, bool, bool) {
+	authID, _, crossAccount, affinityOnly, ok := c.peekWithAffinityOnlyAt(cacheKey, querySessionID, time.Time{})
+	return authID, crossAccount, affinityOnly, ok
+}
+
+// peekWithAffinityOnlyAt is peekWithAffinityOnly reading the bindings live at at
+// (readAt), also returning the binding's provider.
+func (c *SessionCache) peekWithAffinityOnlyAt(cacheKey, querySessionID string, at time.Time) (string, string, bool, bool, bool) {
 	if c == nil || cacheKey == "" {
-		return "", false, false, false
+		return "", "", false, false, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry, ok := c.entries[cacheKey]
-	if !ok || !c.now().Before(entry.expiresAt) {
-		return "", false, false, false
+	if !ok || !c.readAt(at).Before(entry.expiresAt) {
+		return "", "", false, false, false
 	}
-	return entry.authID, entry.crossAccount, isBindingAffinityOnlyAlias(&entry.binding, querySessionID), true
+	return entry.authID, entry.binding.provider, entry.crossAccount, isBindingAffinityOnlyAlias(&entry.binding, querySessionID), true
 }
 
 // getWithAffinityOnly retrieves the bound auth ID, binding provider, cross-account
@@ -1564,10 +1587,75 @@ func (c *SessionCache) sessionCallerScopes(sessionID string) []string {
 	return scopes
 }
 
+// sessionBindingsExpiries returns when each live binding a session lookup can read
+// expires if nothing refreshes it: the bindings stored under keys and the bindings of
+// callerScope on providers recorded for sessionIDs or their affinity-only aliases,
+// followed through the session IDs those bindings carry, as the latest selection lookup
+// walks them. With no providers, the lookup reads no latest selection, so only keys
+// count. None means none is live. It does not refresh TTL or eviction order.
+func (c *SessionCache) sessionBindingsExpiries(keys, sessionIDs []string, callerScope string, providers map[string]struct{}) []time.Time {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	var expiries []time.Time
+	consider := func(entry sessionEntry) {
+		if now.Before(entry.expiresAt) {
+			expiries = append(expiries, entry.expiresAt)
+		}
+	}
+	for _, key := range keys {
+		if entry, ok := c.entries[key]; ok {
+			consider(entry)
+		}
+	}
+	if len(providers) == 0 {
+		return expiries
+	}
+	visited := make(map[string]struct{}, len(sessionIDs))
+	queue := make([]string, 0, len(sessionIDs))
+	enqueue := func(sid string) {
+		if _, seen := visited[sid]; sid != "" && !seen {
+			visited[sid] = struct{}{}
+			queue = append(queue, sid)
+		}
+	}
+	for _, sid := range sessionIDs {
+		enqueue(sid)
+	}
+	for head := 0; head < len(queue); head++ {
+		sid := queue[head]
+		for _, groupKeys := range []map[string]struct{}{c.sessionGroups[sid], c.affinityAliasGroups[sid]} {
+			for key := range groupKeys {
+				entry, ok := c.groups[key]
+				if !ok || entry.binding.callerScope != callerScope || !now.Before(entry.expiresAt) {
+					continue
+				}
+				if _, read := providers[entry.binding.provider]; !read {
+					continue
+				}
+				consider(entry)
+				for _, peer := range bindingIdentitySessionIDs(entry.binding) {
+					enqueue(peer)
+				}
+			}
+		}
+	}
+	return expiries
+}
+
 // latestSessionAuth observes the newest live selection on the requested real providers.
 // It does not refresh TTL or eviction order and visits only this session's groups.
 func (c *SessionCache) latestSessionAuth(sessionID string, providers map[string]struct{}, callerScopes ...string) string {
 	authID, _ := c.latestSessionAuthWithState(sessionID, providers, callerScopes...)
+	return authID
+}
+
+// latestSessionAuthAt is latestSessionAuth reading the bindings live at at (readAt).
+func (c *SessionCache) latestSessionAuthAt(at time.Time, sessionID string, providers map[string]struct{}, callerScopes ...string) string {
+	_, _, authID, _, _, _ := c.latestSessionBindingWithProviderAt(at, sessionID, providers, callerScopes...)
 	return authID
 }
 
@@ -1584,11 +1672,23 @@ func (c *SessionCache) latestSessionAuthWithState(sessionID string, providers ma
 // and bound auth ID from the same verified cache group without refreshing TTL or
 // eviction order.
 func (c *SessionCache) latestSessionBindingWithState(sessionID string, providers map[string]struct{}, callerScopes ...string) (string, []string, string, bool, bool) {
-	canonical, aliasIDs, authID, _, crossAccount, ok := c.latestSessionBindingWithProvider(sessionID, providers, callerScopes...)
+	return c.latestSessionBindingWithStateAt(time.Time{}, sessionID, providers, callerScopes...)
+}
+
+// latestSessionBindingWithStateAt is latestSessionBindingWithState reading the bindings
+// live at at (readAt).
+func (c *SessionCache) latestSessionBindingWithStateAt(at time.Time, sessionID string, providers map[string]struct{}, callerScopes ...string) (string, []string, string, bool, bool) {
+	canonical, aliasIDs, authID, _, crossAccount, ok := c.latestSessionBindingWithProviderAt(at, sessionID, providers, callerScopes...)
 	return canonical, aliasIDs, authID, crossAccount, ok
 }
 
 func (c *SessionCache) latestSessionBindingWithProvider(sessionID string, providers map[string]struct{}, callerScopes ...string) (string, []string, string, string, bool, bool) {
+	return c.latestSessionBindingWithProviderAt(time.Time{}, sessionID, providers, callerScopes...)
+}
+
+// latestSessionBindingWithProviderAt is latestSessionBindingWithProvider reading the
+// bindings live at at (readAt).
+func (c *SessionCache) latestSessionBindingWithProviderAt(at time.Time, sessionID string, providers map[string]struct{}, callerScopes ...string) (string, []string, string, string, bool, bool) {
 	if c == nil || sessionID == "" || len(providers) == 0 {
 		return "", nil, "", "", false, false
 	}
@@ -1597,7 +1697,7 @@ func (c *SessionCache) latestSessionBindingWithProvider(sessionID string, provid
 	if len(c.sessionGroups[sessionID]) == 0 {
 		return "", nil, "", "", false, false
 	}
-	now := c.now()
+	now := c.readAt(at)
 	var latest sessionEntry
 	crossAccount := false
 	firstAuthID := ""
@@ -1664,15 +1764,21 @@ func (c *SessionCache) latestSessionBindingWithProvider(sessionID string, provid
 // carrying a body cascade_id). It returns ONLY the parent auth ID without
 // refreshing TTL, altering eviction order, or exposing/propagating crossAccount.
 func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, providers map[string]struct{}, callerScopes ...string) string {
+	return c.latestParentAffinityAuthAt(time.Time{}, parentSessionID, providers, callerScopes...)
+}
+
+// latestParentAffinityAuthAt is latestParentAffinityAuth reading the bindings live at
+// at (readAt).
+func (c *SessionCache) latestParentAffinityAuthAt(at time.Time, parentSessionID string, providers map[string]struct{}, callerScopes ...string) string {
 	if c == nil || parentSessionID == "" || len(providers) == 0 {
 		return ""
 	}
-	if authID := c.latestSessionAuth(parentSessionID, providers, callerScopes...); authID != "" {
+	if authID := c.latestSessionAuthAt(at, parentSessionID, providers, callerScopes...); authID != "" {
 		return authID
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	now := c.now()
+	now := c.readAt(at)
 	var latest sessionEntry
 	for key := range c.affinityAliasGroups[parentSessionID] {
 		entry, okEntry := c.groups[key]

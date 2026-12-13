@@ -36,6 +36,9 @@ func (m *Manager) hasPluginScheduler() bool {
 	if m == nil {
 		return false
 	}
+	// The scheduler's HasScheduler is the embedder's callback, which may read manager
+	// state, so it runs without m.mu: a read lock held across it could deadlock against
+	// a waiting writer.
 	m.mu.RLock()
 	scheduler := m.pluginScheduler
 	m.mu.RUnlock()
@@ -1197,13 +1200,12 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	// subset of the across-priority candidates, so it is narrowed from the same cloned auths.
 	// Session affinity validates existing bindings against every available credential, so the
 	// quota reserve is left to the selector, which applies it only to new bindings. When every
-	// credential is blocked, the recovery waits for the hard reserve of every credential except
-	// the session's bound one, which may serve it again as soon as its cooldown ends.
+	// credential is blocked, the recovery is the one of the credentials Pick serves
+	// (deferPoolRecoveryLocked).
 	allAuths, errAcross := m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, true, reserve && !sessionAffinity, clientHeaders)
 	if errAcross != nil {
-		if sessionAffinity && reserve && anyQuotaReserveConfigured(auths) {
-			bound := affinitySelector.boundCandidate(ctx, provider, routeModel, opts, auths)
-			_, errAcross = m.availableAuthsForRouteModelForRequest(ctx, withoutQuotaReserveFor(auths, bound), provider, routeModel, now, true, true, clientHeaders)
+		if sessionAffinity {
+			errAcross = m.deferPoolRecoveryLocked(ctx, affinitySelector, auths, provider, routeModel, opts, now, reserve, true, errAcross)
 		}
 		return nil, nil, nil, errAcross
 	}
@@ -1212,10 +1214,26 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	reservedAuths := allAuths
 	if sessionAffinity && reserve {
 		reservedAuths, _, _ = quotaReserveFilter(allAuths, now)
-		if len(reservedAuths) == 0 {
+		newSelectionAuths := auths
+		newSelectionBlocked := len(reservedAuths) == 0
+		if !newSelectionBlocked {
+			// A new selection takes only the credentials the weighted candidates keep
+			// (availabilityCandidates), so it fails when every one of those is
+			// hard-reserved, also while a zero-weight one is not.
+			if weighted := affinitySelector.availabilityCandidates(ctx, provider, allAuths); len(weighted) > 0 && len(weighted) < len(allAuths) {
+				kept, _, _ := quotaReserveFilter(weighted, now)
+				newSelectionBlocked = len(kept) == 0
+				newSelectionAuths = affinitySelector.availabilityCandidates(ctx, provider, auths)
+			}
+		}
+		if newSelectionBlocked {
 			// The reserve-aware pass also counts credentials cooling down, so its Retry-After
-			// matches the error the non-affinity path reports.
-			_, newSelectionErr = m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, true, true, clientHeaders)
+			// matches the error the non-affinity path reports. Pick returns it when a session
+			// it cannot serve on its binding now needs a new selection, so the recovery is the
+			// one at which Pick serves the session (deferPoolRecoveryLocked): a binding whose
+			// credential recovers before every reserve ends serves it then.
+			_, newSelectionErr = m.availableAuthsForRouteModelForRequest(ctx, newSelectionAuths, provider, routeModel, now, true, true, clientHeaders)
+			newSelectionErr = m.deferPoolRecoveryLocked(ctx, affinitySelector, auths, provider, routeModel, opts, now, reserve, false, newSelectionErr)
 		}
 	}
 	if schedulerAcross {
@@ -1230,6 +1248,276 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 		selectorAuths = highestPriorityAuths(allAuths)
 	}
 	return priorityAuths, selectorAuths, newSelectionErr, nil
+}
+
+// pendingPoolRecovery is the availability error of a session-affinity request on a
+// blocked pool (the pool is fully blocked, or every available credential is
+// hard-reserved for a new selection) whose recovery is not resolved yet. Finding when
+// Pick serves the session again replays Pick at every recovery of the pool, which is
+// quadratic in the pool's size, so it does not run under m.mu: availableAuthsForSelector
+// takes the snapshot the replay reads while it holds m.mu (deferPoolRecoveryLocked), and
+// the caller resolves the error once it has released m.mu (resolvePoolRecovery). Until
+// then it reads as the plain error.
+type pendingPoolRecovery struct {
+	err error
+	now time.Time
+	// pluginAt is when an active plugin scheduler first receives a credential again: the
+	// first moment one is available and, with the reserve, not hard-reserved, as the
+	// scheduler receives the reserve-filtered credentials (zero when none ever is).
+	pluginAt time.Time
+	// pickRuns reports whether Pick runs right after on the pool: always for a new
+	// selection, and on a fully blocked pool (fullyBlocked) only under rebind-never (the
+	// unavailable binding it inspects) and without an active plugin scheduler.
+	pickRuns, fullyBlocked bool
+	replay                 func(pickRuns bool) (at time.Time, keepalive bool)
+}
+
+func (e *pendingPoolRecovery) Error() string { return e.err.Error() }
+
+func (e *pendingPoolRecovery) Unwrap() error { return e.err }
+
+// deferPoolRecoveryLocked returns err, the availability error of a session-affinity
+// request on pool auths, as a pendingPoolRecovery whose replay reads a snapshot of the
+// pool taken now (poolRecoveriesLocked). fullyBlocked reports that no credential of the
+// pool is available (otherwise every available one is hard-reserved for a new
+// selection). m.mu must be held.
+func (m *Manager) deferPoolRecoveryLocked(ctx context.Context, affinity *SessionAffinitySelector, auths []*Auth, provider, routeModel string, opts cliproxyexecutor.Options, now time.Time, reserve, fullyBlocked bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	recoveries := m.poolRecoveriesLocked(ctx, auths, routeModel, opts.Headers, now, reserve)
+	var pluginAt time.Time
+	for _, entry := range recoveries {
+		at := entry.at
+		if entry.reservedUntil.After(at) {
+			at = entry.reservedUntil
+		}
+		if pluginAt.IsZero() || at.Before(pluginAt) {
+			pluginAt = at
+		}
+	}
+	// The caller goes on to annotate the request's metadata.
+	opts.Metadata = maps.Clone(opts.Metadata)
+	return &pendingPoolRecovery{
+		err:          err,
+		now:          now,
+		pluginAt:     pluginAt,
+		pickRuns:     !fullyBlocked || affinity.rebindNeverForModel(routeModel),
+		fullyBlocked: fullyBlocked,
+		replay: func(pickRuns bool) (time.Time, bool) {
+			at, _, keepalive := replaySessionRecovery(ctx, affinity, recoveries, provider, routeModel, opts, now, pickRuns)
+			return at, keepalive
+		},
+	}
+}
+
+// resolvePoolRecovery returns err with the recovery of a pendingPoolRecovery resolved:
+// the first moment Pick serves the session again (replaySessionRecovery), or none when
+// it never does. An active plugin scheduler that owns the selection (of any request but
+// an Antigravity keepalive, which only Pick serves) receives the available credentials
+// the reserve leaves before Pick and may serve any of them, so then the recovery is the
+// earlier of the moment it receives one (pluginAt) and the replayed one. Any other
+// error is returned as is. m.mu must not be held: the replay runs here.
+func (m *Manager) resolvePoolRecovery(err error) error {
+	pending, ok := err.(*pendingPoolRecovery)
+	if !ok {
+		return err
+	}
+	pluginActive := m.hasPluginScheduler()
+	at, keepalive := pending.replay(pending.pickRuns && !(pending.fullyBlocked && pluginActive))
+	if !keepalive && pluginActive && !pending.pluginAt.IsZero() && (at.IsZero() || pending.pluginAt.Before(at)) {
+		at = pending.pluginAt
+	}
+	return withPoolRecovery(pending.err, at, pending.now)
+}
+
+// poolRecovery is a credential of a blocked pool as the recovery replay reads it: a
+// clone taken under m.mu, the moment its cooldown ends (at; the snapshot's now when it
+// is available already), and the end of a hard reserve that outlasts it (reservedUntil,
+// zero when there is none or the reserve does not apply).
+type poolRecovery struct {
+	auth              *Auth
+	at, reservedUntil time.Time
+}
+
+// poolRecoveriesLocked returns the credentials among auths that serve the route again,
+// ordered by ID, as execution orders the candidates it hands Pick. m.mu must be held.
+func (m *Manager) poolRecoveriesLocked(ctx context.Context, auths []*Auth, routeModel string, headers http.Header, now time.Time, reserve bool) []poolRecovery {
+	recoveries := make([]poolRecovery, 0, len(auths))
+	for _, auth := range auths {
+		if auth == nil {
+			continue
+		}
+		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, m.selectionModelForAuth(auth, routeModel), now, headers)
+		if !blocked {
+			next = now
+		} else if reason == blockReasonDisabled || !next.After(now) {
+			continue
+		}
+		entry := poolRecovery{auth: auth.Clone(), at: next}
+		if until, held := hardQuotaReserveUntil(auth, now); reserve && held && until.After(next) {
+			entry.reservedUntil = until
+		}
+		recoveries = append(recoveries, entry)
+	}
+	slices.SortFunc(recoveries, func(a, b poolRecovery) int { return strings.Compare(a.auth.ID, b.auth.ID) })
+	return recoveries
+}
+
+// replaySessionRecovery replays the recoveries of a blocked pool in order and returns
+// the first moment Pick serves the session, with the credential that serves it through
+// a binding (nil for a new selection), or a zero time when it never does, and whether
+// the request is an Antigravity keepalive. At each recovery, the credentials whose
+// cooldown has ended are Pick's candidates, also those still hard-reserved, since
+// bindings are validated without the reserve. Pick then serves the session on the
+// credential its binding resolves to among them (boundBindingWith; which binding
+// depends on the candidates), refuses it while the binding holds it on another
+// credential, under rebind-never or as an Antigravity cross-account binding
+// (crossAccountPinnedWith), and otherwise makes a new selection, which takes only a
+// credential the weighted candidates keep (availabilityCandidates) and, with the
+// reserve, none under an active hard reserve. An Antigravity keepalive is served only
+// through a binding to an Antigravity credential, since execution refuses one Pick
+// serves on another provider, and never by a new selection; a token count is no
+// keepalive, as Pick serves it as a new selection. Nothing refreshes the session's
+// bindings while it waits, so each one expires on its own (bindingsExpiry): the replay
+// reads them as they will be at each event (sessionLookup.at), and each expiry is an
+// event, as it may change which binding Pick resolves the session through. Pick itself
+// is the exception when it runs right after (pickRuns) and holds the session on a
+// binding naming a credential it cannot serve now: its lookup refreshes the binding when
+// it reads the session's own exact-model one (boundBindingWith), and it binds the
+// session there again when it keeps it there, under rebind-never or the Antigravity
+// cross-account pin. That binding then lives a full TTL from now, and the replay reads
+// the bindings as they are now until then. The LCP matcher reports no expiry, so the
+// replay reads it as it is now until a full TTL from now. Once no binding may be live,
+// Pick makes a new selection and refuses a keepalive. It runs without m.mu, on the
+// snapshot's clones; the session identity is extracted once.
+func replaySessionRecovery(ctx context.Context, affinity *SessionAffinitySelector, recoveries []poolRecovery, provider, routeModel string, opts cliproxyexecutor.Options, now time.Time, pickRuns bool) (time.Time, *Auth, bool) {
+	auths := make([]*Auth, 0, len(recoveries))
+	events := make([]time.Time, 0, 2*len(recoveries)+1)
+	reservedUntil := make(map[*Auth]time.Time, len(recoveries))
+	for _, entry := range recoveries {
+		auths = append(auths, entry.auth)
+		events = append(events, entry.at)
+		if !entry.reservedUntil.IsZero() {
+			events = append(events, entry.reservedUntil)
+			reservedUntil[entry.auth] = entry.reservedUntil
+		}
+	}
+	// availableAt returns Pick's candidates at a moment, in ID order.
+	availableAt := func(at time.Time, available []*Auth) []*Auth {
+		available = available[:0]
+		for _, entry := range recoveries {
+			if !entry.at.After(at) {
+				available = append(available, entry.auth)
+			}
+		}
+		return available
+	}
+	lookup := newSessionLookup(opts)
+	keepalive := !isCountTokensOperationMetadata(opts.Metadata) && lookup.isKeepalive(provider, auths)
+	holdUntil, expiries := affinity.bindingsExpiry(provider, routeModel, lookup, auths)
+	refreshed := false
+	if pickRuns && !keepalive && holdUntil.After(now) {
+		availableNow := availableAt(now, nil)
+		if _, heldID, exact := affinity.boundBindingWith(ctx, provider, routeModel, lookup, availableNow); heldID != "" {
+			refreshed = exact || affinity.rebindNeverForModel(routeModel)
+			if !refreshed {
+				_, refreshed = affinity.crossAccountPinnedWith(ctx, provider, routeModel, lookup, availableNow)
+			}
+		}
+	}
+	if refreshed {
+		holdUntil = affinity.refreshedBindingExpiry()
+	} else {
+		events = append(events, expiries...)
+	}
+	if holdUntil.After(now) {
+		events = append(events, holdUntil)
+	}
+	slices.SortFunc(events, time.Time.Compare)
+	events = slices.CompactFunc(events, time.Time.Equal)
+	available := make([]*Auth, 0, len(recoveries))
+	for _, at := range events {
+		bindingsLive := at.Before(holdUntil)
+		if keepalive && !bindingsLive {
+			break
+		}
+		available = availableAt(at, available)
+		if bindingsLive {
+			if !refreshed {
+				lookup.at = at
+			}
+			bound, heldID, _ := affinity.boundBindingWith(ctx, provider, routeModel, lookup, available)
+			if bound != nil && (!keepalive || canonicalSchedulingProvider(executorKeyFromAuth(bound)) == "antigravity") {
+				return at, bound, keepalive
+			}
+			if keepalive || (heldID != "" && affinity.rebindNeverForModel(routeModel)) {
+				continue
+			}
+			if _, held := affinity.crossAccountPinnedWith(ctx, provider, routeModel, lookup, available); held {
+				continue
+			}
+		}
+		for _, auth := range affinity.availabilityCandidates(ctx, provider, available) {
+			if !reservedUntil[auth].After(at) {
+				return at, nil, keepalive
+			}
+		}
+	}
+	return time.Time{}, nil, keepalive
+}
+
+// isPendingPoolRecovery reports whether err is a pendingPoolRecovery, whose resolution
+// replays when Pick serves the session again.
+func isPendingPoolRecovery(err error) bool {
+	_, ok := err.(*pendingPoolRecovery)
+	return ok
+}
+
+// withSessionRecovery returns errPick, Pick's refusal of a session that a binding holds
+// on a credential it cannot serve (session_auth_unavailable, under rebind-never or the
+// Antigravity cross-account pin), with the moment the replay found that Pick serves the
+// session again as its Retry-After: recovery is the replayed availability error of the
+// blocked pool the selection ran on (resolvePoolRecovery), resolved at now. Without it,
+// the terminal annotation would attach the pool's earliest recovery, which may be a
+// credential the binding does not let serve the session. A replay that finds no
+// recovery leaves the refusal without one. Any other error is returned as is.
+func withSessionRecovery(errPick, recovery error, now time.Time) error {
+	var authErr *Error
+	if recovery == nil || !errors.As(errPick, &authErr) || authErr == nil || authErr.Code != "session_auth_unavailable" {
+		return errPick
+	}
+	return &poolCooldownTerminalError{cause: errPick, deadline: poolRecoveryAt(recovery, now)}
+}
+
+// poolRecoveryAt returns when err, the availability error of a blocked pool, says the
+// pool recovers, or a zero time when it names no recovery.
+func poolRecoveryAt(err error, now time.Time) time.Time {
+	switch typed := err.(type) {
+	case *modelCooldownError:
+		return now.Add(typed.resetIn)
+	case *authUnavailableError:
+		if typed.retryAfter > 0 {
+			return now.Add(typed.retryAfter)
+		}
+	}
+	return time.Time{}
+}
+
+// withPoolRecovery returns err, the availability error of a fully blocked pool, with its
+// recovery moved to at, or with none when at is zero: then the pool never serves the
+// request, so there is no cooldown to wait out either.
+func withPoolRecovery(err error, at, now time.Time) error {
+	switch typed := err.(type) {
+	case *modelCooldownError:
+		if at.IsZero() {
+			return newAuthUnavailableErrorWithCause(time.Time{}, now, typed.cause)
+		}
+		return newModelCooldownErrorForCandidates(typed.model, typed.provider, at.Sub(now), typed.cause, typed.claudeCooldown, typed.claudeSignals)
+	case *authUnavailableError:
+		return newAuthUnavailableErrorWithCause(at, now, typed.cause)
+	}
+	return err
 }
 
 // selectorFallback returns the selector a session-affinity selector delegates new bindings to.
@@ -2905,6 +3193,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		available, selectorAuths, errNewSelection, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, opts, now, schedulerAcross, pinnedAuthID == "")
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
+			errAvailable = m.resolvePoolRecovery(errAvailable)
 			m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
 			return nil, nil, errAvailable
 		}
@@ -2915,12 +3204,16 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		fullAvailable, _, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, provider, model, opts, now, true, false)
 		if errAccounting != nil {
 			m.mu.RUnlock()
-			return nil, nil, errAccounting
+			return nil, nil, m.resolvePoolRecovery(errAccounting)
 		}
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
 	m.mu.RUnlock()
+	// The pool's recovery is replayed without m.mu (resolvePoolRecovery).
+	replayed := isPendingPoolRecovery(errAvailable) || isPendingPoolRecovery(errNewSelection)
+	errAvailable = m.resolvePoolRecovery(errAvailable)
+	errNewSelection = m.resolvePoolRecovery(errNewSelection)
 
 	var (
 		selected *Auth
@@ -2949,6 +3242,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			_, selectorAuths, errNewSelection, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, opts, now, schedulerAcross, pinnedAuthID == "")
 			if errAvailable != nil {
 				m.mu.RUnlock()
+				errAvailable = m.resolvePoolRecovery(errAvailable)
 				m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, effectiveTried, errAvailable)
 				return nil, nil, errAvailable
 			}
@@ -2956,7 +3250,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 				fullAvailable, _, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, provider, model, opts, now, true, false)
 				if errAccounting != nil {
 					m.mu.RUnlock()
-					return nil, nil, errAccounting
+					return nil, nil, m.resolvePoolRecovery(errAccounting)
 				}
 				accountingAuths = fullAvailable
 			} else {
@@ -2964,6 +3258,8 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			}
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
+			replayed = isPendingPoolRecovery(errNewSelection)
+			errNewSelection = m.resolvePoolRecovery(errNewSelection)
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
@@ -2986,6 +3282,12 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 				} else if len(candidates) == 0 {
 					errPick = &Error{Code: "auth_not_found", Message: "no auth available"}
 				}
+			} else if replayed {
+				recovery := errAvailable
+				if recovery == nil {
+					recovery = errNewSelection
+				}
+				errPick = withSessionRecovery(errPick, recovery, now)
 			}
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -3009,6 +3311,23 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	return authCopy, executor, nil
 }
 
+// withDirectSelectionCallerScope scopes the session bindings of a direct
+// selection by its client key, as the handler execution paths do
+// (CallerScopeMetadataKey from userApiKey), when its options carry no caller
+// scope: Codex search, live and realtime, and Muse Code select an auth without
+// the handler metadata. The scope goes into a copy of the metadata, so options
+// the caller reuses for another client key do not carry this key's scope.
+func withDirectSelectionCallerScope(ctx context.Context, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+	if sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey) != "" {
+		return opts
+	}
+	if callerScope := cliproxysession.CallerScope(clientAPIKeyFromContext(ctx)); callerScope != "" {
+		opts.Metadata = cloneRequestMetadata(opts.Metadata)
+		opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = callerScope
+	}
+	return opts
+}
+
 // SelectAuth selects one credential through the configured scheduling strategy.
 // It does not execute or alter the selected credential's result state.
 func (m *Manager) SelectAuth(ctx context.Context, provider, model string, opts cliproxyexecutor.Options) (*Auth, error) {
@@ -3025,6 +3344,7 @@ func (m *Manager) SelectAuthExcluding(ctx context.Context, provider, model strin
 	if errDisabled != nil {
 		return nil, errDisabled
 	}
+	opts = withDirectSelectionCallerScope(ctx, opts)
 	selected, _, errPick := m.pickNextLegacy(ctx, provider, model, opts, tried)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
@@ -3057,6 +3377,7 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 	if errDisabled != nil {
 		return nil, errDisabled
 	}
+	opts = withDirectSelectionCallerScope(ctx, opts)
 
 	selectionCtx := withRequiredAuthKind(ctx, requiredKind)
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
@@ -3085,6 +3406,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if errDisabled != nil {
 		return nil, errDisabled
 	}
+	opts = withDirectSelectionCallerScope(ctx, opts)
 	selectionCtx := withCredentialPolicy(ctx, policy)
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
@@ -3268,6 +3590,24 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 // other than excludedAuthID can serve model across providers. When no primary
 // candidate exists, an available API fallback leg of the routing profile
 // (fallback target api) counts too, because a fresh request would reach it.
+// A replay that execution pins before selection runs on that credential
+// (replayOwner): the owner of its continuation or the issuer of its Antigravity
+// continuationToken. That rules out the fallback leg too: the owner is the only
+// target, and none when it is excludedAuthID or the lookup fails, which fails the
+// replay. A session that an Antigravity cross-account binding holds runs only on
+// its bound credential (sessionCrossAccountBinding), so that credential is its
+// only target too; the binding holds it only while an Antigravity credential other
+// than excludedAuthID, which the attempt leaves out, is among Pick's candidates.
+// The fallback leg runs only when no such binding holds the session after the
+// primary leg, which execution reads with the excluded credential included
+// (sessionCrossAccountPinned). An Antigravity keepalive runs only on the credential
+// its existing binding names (keepaliveHasTarget), also when execution pins it to
+// an owner. A session bound to an available credential other than excludedAuthID
+// runs there, also when a hard reserve keeps a new selection off it
+// (sessionBindingHasTarget). An active plugin scheduler receives the available
+// candidates the reserve leaves before the session affinity selector and may serve
+// any of them, so neither the hold nor the binding is applied to its selections, as
+// selection inspects no unavailable binding for them either.
 func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excludedAuthID string) bool {
 	if m == nil {
 		return false
@@ -3278,21 +3618,238 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 		return m.hasAlternativeHomeTargetForModel(ctx, model, opts, excludedAuthID)
 	}
 	ctx = m.ensureRoutingProfile(ctx)
+	req := cliproxyexecutor.Request{Model: model, Payload: opts.OriginalRequest}
+	if pinnedAuthIDFromMetadata(opts.Metadata) == "" && len(opts.OriginalRequest) > 0 {
+		owner, errOwner := m.replayOwner(ctx, providers, req, opts)
+		if errOwner != nil {
+			return false
+		}
+		keepalive := m.isAntigravityKeepaliveRequest(ctx, providers, opts)
+		if owner != "" {
+			if owner == excludedAuthID {
+				return false
+			}
+			if keepalive {
+				return m.keepaliveHasTarget(ctx, providers, model, pinnedOptions(opts, owner), excludedAuthID)
+			}
+			return m.authAvailableForModel(ctx, providers, owner, model, pinnedOptions(opts, owner))
+		}
+		if keepalive {
+			return m.keepaliveHasTarget(ctx, providers, model, opts, excludedAuthID)
+		}
+	}
+	if !m.hasPluginScheduler() {
+		if boundID, held := m.sessionCrossAccountBinding(ctx, providers, req, opts, excludedAuthID); held {
+			return boundID != excludedAuthID && m.authAvailableForModel(ctx, providers, boundID, model, opts)
+		}
+		if m.sessionBindingHasTarget(ctx, providers, req, opts, excludedAuthID) {
+			return true
+		}
+	}
 	if m.hasAvailableTargetForModel(ctx, providers, model, opts, excludedAuthID) {
 		return true
 	}
-	fallback := m.providerFallbackFor(ctx, providers, cliproxyexecutor.Request{Model: model}, opts)
-	if fallback.target != internalconfig.ProviderFallbackAPI {
+	fallback := m.providerFallbackFor(ctx, providers, req, opts)
+	if fallback.target != internalconfig.ProviderFallbackAPI || m.sessionCrossAccountPinned(ctx, providers, req, opts) {
 		return false
 	}
 	legCtx := withRoutingFallbackLeg(withRoutingProfile(ctx, routingProfileFromContext(ctx).apiFallbackProfile(fallback.provider)), fallback.target)
 	return m.hasAvailableTargetForModel(legCtx, []string{fallback.provider}, model, opts, excludedAuthID)
 }
 
-// hasAvailableTargetForModel reports whether a credential other than
-// excludedAuthID is eligible under the routing profile in ctx and currently
-// available for model across providers.
-func (m *Manager) hasAvailableTargetForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excludedAuthID string) bool {
+// replayOwner returns the credential that execution pins the request to before
+// selection, as execute does: the owner of its continuation (withContinuationAuth)
+// or the issuer of its Antigravity continuationToken
+// (withAntigravityContinuationAuth). The error is the one execution refuses the
+// request with.
+func (m *Manager) replayOwner(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (string, error) {
+	normalized := m.normalizeProviders(providers)
+	req, opts = cliproxysession.Enrich(req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return "", errOwner
+	}
+	if _, opts, errOwner = m.withAntigravityContinuationAuth(ctx, normalized, req, opts); errOwner != nil {
+		return "", errOwner
+	}
+	return pinnedAuthIDFromMetadata(opts.Metadata), nil
+}
+
+// pinnedOptions returns a copy of opts pinned to authID.
+func pinnedOptions(opts cliproxyexecutor.Options, authID string) cliproxyexecutor.Options {
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = authID
+	return opts
+}
+
+// keepaliveHasTarget reports whether selection serves the Antigravity keepalive in
+// opts on a credential other than excludedAuthID. Session affinity serves a keepalive
+// only on the credential its existing binding names, and refuses it unbound, without
+// binding or reserving anything, so the check runs that Pick, unlogged
+// (withSelectorProbe), on the route's candidates other than excludedAuthID (only the
+// pinned one when opts carries a pin, as execution narrows a pinned request), on a
+// copy of the metadata. Execution refuses a keepalive Pick serves on a credential of
+// another provider, so only an Antigravity credential counts. excludedAuthID need not
+// be the keepalive's credential: the turn-start policy check excludes the socket's pin.
+func (m *Manager) keepaliveHasTarget(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excludedAuthID string) bool {
+	providerSet := m.routeProviderSet(providers)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
+	setAntigravityKeepaliveMetadata(&opts, true)
+	m.mu.RLock()
+	affinity, ok := m.selector.(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		m.mu.RUnlock()
+		return false
+	}
+	selectionModel := selectionArgForSelector(affinity, model)
+	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionModel
+	keep := func(id string) bool { return id != excludedAuthID && (pinnedAuthID == "" || id == pinnedAuthID) }
+	var selectorAuths []*Auth
+	if candidates := m.routeCandidatesLocked(providerSet, model, eligibility, keep); len(candidates) > 0 {
+		_, selectorAuths, _, _ = m.availableAuthsForSelector(ctx, affinity, candidates, "mixed", model, opts, time.Now(), false, pinnedAuthID == "")
+	}
+	m.mu.RUnlock()
+	picked, errPick := affinity.Pick(withSelectorProbe(selectorContextForAvailableAuths(ctx, affinity, model)), "mixed", selectionModel, opts, selectorAuths)
+	return errPick == nil && picked != nil && canonicalSchedulingProvider(executorKeyFromAuth(picked)) == "antigravity"
+}
+
+// isAntigravityKeepaliveRequest reports whether selection treats the request as an
+// Antigravity prompt-cache keepalive, as pickNextMixedLegacy marks it.
+func (m *Manager) isAntigravityKeepaliveRequest(ctx context.Context, providers []string, opts cliproxyexecutor.Options) bool {
+	return !isCountRequest(ctx) && !isCountTokensOperationMetadata(opts.Metadata) &&
+		hasAntigravityProvider(m.normalizeProviders(providers)) &&
+		cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest)
+}
+
+// authAvailableForModel reports whether selection can serve the request on the
+// existing binding or pin to authID now: authID is one of its candidates
+// (routeCandidatesLocked; a request pinned in opts skips the provider policy) and
+// available without the quota reserve, which an existing binding skips, and Pick
+// does not drop it by weight (weightSelectableLocked).
+func (m *Manager) authAvailableForModel(ctx context.Context, providers []string, authID, model string, opts cliproxyexecutor.Options) bool {
+	providerSet := m.routeProviderSet(providers)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pluginActive := m.hasPluginScheduler()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	candidates := m.routeCandidatesLocked(providerSet, model, eligibility, func(id string) bool { return id == authID })
+	if len(candidates) == 0 {
+		return false
+	}
+	available, _, _, errAvailable := m.availableAuthsForSelector(ctx, m.selector, candidates, "mixed", model, opts, time.Now(), false, false)
+	return errAvailable == nil && len(m.weightSelectableLocked(ctx, available, pluginActive)) > 0
+}
+
+// weightSelectableLocked returns the credentials among auths, the credentials
+// available now, that the selector's Pick may serve: while weighted round-robin is
+// active it never serves a zero-weight credential that the routing profile does not
+// prefer, for a binding, a pin, or a new selection
+// (SessionAffinitySelector.availabilityCandidates, PipelineSelector.weightedCandidates).
+// availableAuthsForSelector already drops them for a weighted selector. An active
+// plugin scheduler (pluginActive, read before m.mu is taken: hasPluginScheduler calls
+// the embedder) receives the available candidates without that filter and may serve
+// any of them, so then every credential counts. m.mu must be held.
+func (m *Manager) weightSelectableLocked(ctx context.Context, auths []*Auth, pluginActive bool) []*Auth {
+	if pluginActive {
+		return auths
+	}
+	switch s := m.selector.(type) {
+	case *SessionAffinitySelector:
+		return s.availabilityCandidates(ctx, "mixed", auths)
+	case *PipelineSelector:
+		return s.weightedCandidates(ctx, "mixed", auths)
+	}
+	return auths
+}
+
+// sessionBindingHasTarget reports whether Pick serves the request's session on its
+// existing binding to a credential other than excludedAuthID that is among its
+// candidates and available now (boundCandidateFor). A binding is validated without the
+// quota reserve, so a hard-reserved credential the session is bound to serves it,
+// though a new selection, which hasAvailableTargetForModel judges, would not take it.
+// A token count reads no binding.
+func (m *Manager) sessionBindingHasTarget(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, excludedAuthID string) bool {
+	if m == nil || isCountRequest(ctx) || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return false
+	}
+	req, opts = cliproxysession.Enrich(req, opts)
+	model := authSelectionModelFromOptions(opts, req.Model)
+	providerSet := m.routeProviderSet(providers)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	affinity, ok := m.selector.(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		return false
+	}
+	candidates := m.routeCandidatesLocked(providerSet, model, eligibility, func(id string) bool { return id != excludedAuthID })
+	if len(candidates) == 0 {
+		return false
+	}
+	available, errAvailable := m.availableAuthsForRouteModelForRequest(ctx, candidates, "mixed", model, time.Now(), true, false, opts.Headers)
+	if errAvailable != nil {
+		return false
+	}
+	return affinity.boundCandidateFor(ctx, "mixed", selectionArgForSelector(m.selector, model), opts, available) != nil
+}
+
+// sessionCrossAccountPinned reports whether an Antigravity binding with
+// cross-account history holds the request's session (sessionCrossAccountBinding).
+func (m *Manager) sessionCrossAccountPinned(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	_, pinned := m.sessionCrossAccountBinding(ctx, providers, req, opts, "")
+	return pinned
+}
+
+// sessionCrossAccountBinding returns the credential that holds the request's
+// session, and whether one does: an Antigravity binding with cross-account history,
+// on which every further attempt is served or refused
+// (SessionAffinitySelector.crossAccountPinned), so neither another credential nor a
+// fallback leg may serve the session. Pick reads that binding only while an
+// Antigravity credential is among its candidates, the credentials available now, so
+// the check takes those: with every Antigravity credential cooling, Pick serves the
+// session elsewhere, and nothing holds it. On a pool with nothing available,
+// selection fails before Pick, and the session stays held until the pool recovers,
+// so the check then takes every candidate of the route. It reads the bindings as they
+// are now, after the results of the attempts made so far, so a failure that released
+// the binding (the binding of a session without an explicit ID) no longer holds the
+// request. A token count is never held: Pick serves it as a new selection.
+// excludedAuthID, when set, is a credential the attempt the check is for leaves out
+// of Pick's candidates (a failed credential, or a pin the profile rejects), so it
+// takes no part in whether an Antigravity credential is among them.
+func (m *Manager) sessionCrossAccountBinding(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, excludedAuthID string) (string, bool) {
+	if m == nil || isCountRequest(ctx) || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return "", false
+	}
+	normalized := m.normalizeProviders(providers)
+	if !hasAntigravityProvider(normalized) {
+		return "", false
+	}
+	req, opts = cliproxysession.Enrich(req, opts)
+	model := authSelectionModelFromOptions(opts, req.Model)
+	providerSet := m.routeProviderSet(normalized)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	affinity, ok := m.selector.(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		return "", false
+	}
+	candidates := m.routeCandidatesLocked(providerSet, model, eligibility, func(id string) bool { return id != excludedAuthID })
+	if len(candidates) == 0 {
+		return "", false
+	}
+	if available, errAvailable := m.availableAuthsForRouteModelForRequest(ctx, candidates, "mixed", model, time.Now(), true, false, opts.Headers); errAvailable == nil {
+		candidates = available
+	}
+	return affinity.crossAccountPinned(ctx, "mixed", selectionArgForSelector(m.selector, model), opts, candidates)
+}
+
+// routeProviderSet returns the canonical providers among providers that have an
+// executor.
+func (m *Manager) routeProviderSet(providers []string) map[string]struct{} {
 	normalized := m.normalizeProviders(providers)
 	providerSet := make(map[string]struct{}, len(normalized))
 	for _, provider := range normalized {
@@ -3305,22 +3862,26 @@ func (m *Manager) hasAvailableTargetForModel(ctx context.Context, providers []st
 		}
 		providerSet[p] = struct{}{}
 	}
+	return providerSet
+}
+
+// routeCandidatesLocked returns the credentials selection takes as candidates for
+// model on providerSet under eligibility: enabled, admitted, of a listed provider
+// with an executor, and serving the route model. keep, when set, narrows them by
+// ID. m.mu must be held.
+func (m *Manager) routeCandidatesLocked(providerSet map[string]struct{}, model string, eligibility authSelectionEligibility, keep func(authID string) bool) []*Auth {
 	if len(providerSet) == 0 {
-		return false
+		return nil
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	modelKey := canonicalModelKey(model)
 	registryRef := registry.GetGlobalRegistry()
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	candidates := make([]*Auth, 0, len(m.auths))
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
 		}
 		candidateID := strings.TrimSpace(candidate.ID)
-		if candidateID == "" || candidateID == excludedAuthID {
+		if candidateID == "" || (keep != nil && !keep(candidateID)) {
 			continue
 		}
 		if !eligibility.allows(candidate, model) {
@@ -3341,11 +3902,46 @@ func (m *Manager) hasAvailableTargetForModel(ctx context.Context, providers []st
 		}
 		candidates = append(candidates, candidate)
 	}
+	return candidates
+}
+
+// hasAvailableTargetForModel reports whether a credential other than
+// excludedAuthID is eligible under the routing profile in ctx, currently
+// available for model across providers, and not dropped by weight
+// (weightSelectableLocked).
+func (m *Manager) hasAvailableTargetForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excludedAuthID string) bool {
+	providerSet := m.routeProviderSet(providers)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pluginActive := m.hasPluginScheduler()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	candidates := m.routeCandidatesLocked(providerSet, model, eligibility, func(id string) bool { return id != excludedAuthID })
+	if len(candidates) == 0 {
+		return false
+	}
+	// Pick gets the credentials available now across priority tiers and drops the ones
+	// it never serves by weight before it narrows them to a tier or reserve level. So a
+	// lower tier with a weight still serves when the highest one has none, and a
+	// preferred credential that is cooling down takes no preference exception from an
+	// available one.
+	now := time.Now()
+	available, errAvailable := m.availableAuthsForRouteModelForRequest(ctx, candidates, "mixed", model, now, true, false, opts.Headers)
+	if errAvailable != nil {
+		return false
+	}
+	if pipeline, bare := m.selector.(*PipelineSelector); bare && !pluginActive {
+		// A bare pipeline removes the hard-reserved credentials before its Pick takes a
+		// preferred one or drops zero weights (availableAuthsForPipeline), so a
+		// hard-reserved preferred credential takes no preference exception either.
+		_, kept, _, errKept := m.availableAuthsForSelector(ctx, pipeline, available, "mixed", model, opts, now, false, true)
+		return errKept == nil && len(pipeline.weightedCandidates(ctx, "mixed", kept)) > 0
+	}
+	candidates = m.weightSelectableLocked(ctx, available, pluginActive)
 	if len(candidates) == 0 {
 		return false
 	}
 	// A failover target is a new selection, so the quota reserve applies.
-	available, _, _, errAvailable := m.availableAuthsForSelector(ctx, m.selector, candidates, "mixed", model, opts, time.Now(), false, true)
+	available, _, _, errAvailable = m.availableAuthsForSelector(ctx, m.selector, candidates, "mixed", model, opts, now, false, true)
 	return errAvailable == nil && len(available) > 0
 }
 
@@ -3464,6 +4060,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		available, selectorAuths, errNewSelection, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, opts, now, schedulerAcross, pinnedAuthID == "")
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
+			errAvailable = m.resolvePoolRecovery(errAvailable)
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
 			return nil, nil, "", errAvailable
 		}
@@ -3474,12 +4071,16 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		fullAvailable, _, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, "mixed", model, opts, now, true, false)
 		if errAccounting != nil {
 			m.mu.RUnlock()
-			return nil, nil, "", errAccounting
+			return nil, nil, "", m.resolvePoolRecovery(errAccounting)
 		}
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
 	m.mu.RUnlock()
+	// The pool's recovery is replayed without m.mu (resolvePoolRecovery).
+	replayed := isPendingPoolRecovery(errAvailable) || isPendingPoolRecovery(errNewSelection)
+	errAvailable = m.resolvePoolRecovery(errAvailable)
+	errNewSelection = m.resolvePoolRecovery(errNewSelection)
 
 	var (
 		selected *Auth
@@ -3508,6 +4109,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			_, selectorAuths, errNewSelection, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, opts, now, schedulerAcross, pinnedAuthID == "")
 			if errAvailable != nil {
 				m.mu.RUnlock()
+				errAvailable = m.resolvePoolRecovery(errAvailable)
 				m.warnLogAuthUnavailable(ctx, providers, model, opts, effectiveTried, errAvailable)
 				return nil, nil, "", errAvailable
 			}
@@ -3515,7 +4117,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				fullAvailable, _, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, "mixed", model, opts, now, true, false)
 				if errAccounting != nil {
 					m.mu.RUnlock()
-					return nil, nil, "", errAccounting
+					return nil, nil, "", m.resolvePoolRecovery(errAccounting)
 				}
 				accountingAuths = fullAvailable
 			} else {
@@ -3523,6 +4125,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			}
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
+			replayed = isPendingPoolRecovery(errNewSelection)
+			errNewSelection = m.resolvePoolRecovery(errNewSelection)
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
@@ -3563,6 +4167,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				} else if len(candidates) == 0 {
 					errPick = &Error{Code: "auth_not_found", Message: "no auth available"}
 				}
+			} else if replayed {
+				recovery := errAvailable
+				if recovery == nil {
+					recovery = errNewSelection
+				}
+				errPick = withSessionRecovery(errPick, recovery, now)
 			}
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -3858,6 +4468,16 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		if isOther && pinnedAuthID == "" && !quotaReserveSkipped(ctx) {
+			// A sibling is reached only by a new selection, which a hard reserve keeps
+			// away until it recovers. The failed credentials are left alone: one served
+			// despite its reserve is bound to the request, so the retry reaches it again.
+			if until, held := hardQuotaReserveUntil(candidate, now); held && !blocked {
+				blocked, reason, next = true, blockReasonCooldown, until
+			} else if blocked && reason != blockReasonDisabled && next.After(now) {
+				next = laterHardQuotaReserveDeadline(candidate, next, now)
+			}
+		}
 		if !blocked {
 			snap.hasUnblocked = true
 			if !hasExcluded {

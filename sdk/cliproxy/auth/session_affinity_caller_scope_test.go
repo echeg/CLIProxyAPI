@@ -2,11 +2,14 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -213,5 +216,296 @@ func TestLookupAffinityFindsCallerScopedAntigravityLatestBinding(t *testing.T) {
 	bind(cliproxysession.CallerScope("ag-client-key-b"), modelA, "account-c")
 	if got, status := selector.LookupAffinity("antigravity", modelA, id); status != "ambiguous" {
 		t.Fatalf("LookupAffinity() = (%q, %q), want ambiguous across two callers", got, status)
+	}
+}
+
+// An Antigravity latest selection replaces the exact-model lookup only within its
+// own caller scope: another caller's exact binding of the same session and model
+// on a different credential still counts, so a mixed lookup reports "ambiguous".
+func TestLookupAffinityMixedKeepsOtherCallersExactBinding(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
+	const model = "claude-sonnet-4-6"
+	headers := http.Header{"X-Session-Id": {"mixed-caller-scoped"}}
+	id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+	id = cliproxysession.BoundSessionIdentity(id)
+	if id == "" {
+		t.Fatal("test request did not provide an explicit session")
+	}
+	scopeA := cliproxysession.CallerScope("mixed-client-key-a")
+	agKey := sessionAffinityCacheKey("antigravity", id, model, scopeA)
+	selector.cache.setSessionAliasesPreserveForeignOwners("ag-account", "antigravity", id, agKey, false, []string{agKey}, nil, scopeA)
+	if got, status := selector.LookupAffinity("mixed", model, id); got != "ag-account" || status != "bound" {
+		t.Fatalf("LookupAffinity() = (%q, %q), want bound to ag-account", got, status)
+	}
+
+	claude := &Auth{ID: "claude-account", Provider: "claude", Status: StatusActive}
+	opts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: cliproxysession.CallerScope("mixed-client-key-b")},
+	}
+	if picked, errPick := selector.Pick(context.Background(), "mixed", model, opts, []*Auth{claude}); errPick != nil || picked.ID != claude.ID {
+		t.Fatalf("Pick() = %v, %v", picked, errPick)
+	}
+	if got, status := selector.LookupAffinity("mixed", model, id); status != "ambiguous" {
+		t.Fatalf("LookupAffinity() = (%q, %q), want ambiguous across the two callers", got, status)
+	}
+}
+
+// Direct selections (Codex search, live and realtime, Muse Code) carry no handler
+// metadata, so they take the caller scope from the client key in ctx: a second key
+// sending the same session gets its own binding instead of the first key's, and
+// the first key keeps its binding, also when the caller reuses its options.
+func TestDirectSelectionBindsSessionsPerClientKey(t *testing.T) {
+	const model = "direct-selection-caller-model"
+	for _, entry := range []string{"by-kind", "excluding"} {
+		t.Run(entry, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+			t.Cleanup(selector.Stop)
+			manager.SetSelector(selector)
+			// Selection resolves the provider's executor; it is never called.
+			manager.RegisterExecutor(&claudeFallbackExecutor{provider: "codex"})
+			for _, suffix := range []string{"a", "b"} {
+				id := t.Name() + "-" + suffix
+				registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+				if _, errRegister := manager.Register(WithSkipPersist(context.Background()), providerPolicyAuth(providerPolicyTestAuth{id, "codex", AuthKindOAuth, ""})); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			// One options value serves every key, as an SDK caller may reuse it: the scope
+			// inferred for one key must not stick to it.
+			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"direct-shared-session"}}, Metadata: map[string]any{}}
+			selectFor := func(key string) string {
+				t.Helper()
+				ctx := ginContextWithKey(key)
+				defer func() {
+					if scope, ok := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey]; ok {
+						t.Fatalf("selection for %s left caller scope %v in the caller's metadata", key, scope)
+					}
+				}()
+				var selected *Auth
+				var errSelect error
+				if entry == "by-kind" {
+					selected, errSelect = manager.SelectAuthByKind(ctx, "codex", model, AuthKindOAuth, opts)
+				} else {
+					selected, errSelect = manager.SelectAuthExcluding(ctx, "codex", model, opts, nil)
+				}
+				if errSelect != nil || selected == nil {
+					t.Fatalf("select for %s = %v, %v", key, selected, errSelect)
+				}
+				return selected.ID
+			}
+			first := selectFor("direct-key-a")
+			if second := selectFor("direct-key-b"); second == first {
+				t.Fatalf("key B was served by key A's bound credential %s; want its own binding", second)
+			}
+			if again := selectFor("direct-key-a"); again != first {
+				t.Fatalf("key A credential = %s on its second selection, want its bound %s", again, first)
+			}
+		})
+	}
+}
+
+// With rebind-on-models configured, selection reads a caller's exact-model binding
+// before its Antigravity latest selection (explicitAffinityBinding), so the
+// observer reports that binding too, not the latest selection made for another
+// model. Without the setting the latest selection still wins.
+func TestLookupAffinityRebindOnModelsPrefersExactBinding(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
+	const modelA, modelB = "gemini-3-flash", "claude-sonnet-4-6"
+	headers := http.Header{"X-Session-Id": {"ag-rebind-exact"}}
+	id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+	id = cliproxysession.BoundSessionIdentity(id)
+	if id == "" {
+		t.Fatal("test request did not provide an explicit session")
+	}
+	scope := cliproxysession.CallerScope("ag-rebind-client-key")
+	bind := func(model, authID string) string {
+		key := sessionAffinityCacheKey("antigravity", id, model, scope)
+		selector.cache.setSessionAliasesPreserveForeignOwners(authID, "antigravity", id, key, false, []string{key}, nil, scope)
+		return key
+	}
+	exactKey := bind(modelA, "account-a")
+	bind(modelB, "account-b")
+	// Keep modelA's exact binding on account-a after the later selection of modelB.
+	selector.cache.CompareAndDelete(exactKey, "account-b")
+	selector.cache.Set(exactKey, "account-a")
+
+	if got, status := selector.LookupAffinity("antigravity", modelA, id); got != "account-b" || status != "bound" {
+		t.Fatalf("without rebind-on-models LookupAffinity() = (%q, %q), want the latest account-b", got, status)
+	}
+	selector.SetRebindOnModels([]string{modelA})
+	if got, status := selector.LookupAffinity("antigravity", modelA, id); got != "account-a" || status != "bound" {
+		t.Fatalf("rebind-on-models LookupAffinity() = (%q, %q), want the exact account-a", got, status)
+	}
+	auths := []*Auth{
+		{ID: "account-a", Provider: "antigravity", Status: StatusActive},
+		{ID: "account-b", Provider: "antigravity", Status: StatusActive},
+	}
+	opts := cliproxyexecutor.Options{Headers: headers, Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: scope}}
+	if picked, errPick := selector.Pick(context.Background(), "antigravity", modelA, opts, auths); errPick != nil || picked.ID != "account-a" {
+		t.Fatalf("Pick() = %v, %v; want the account-a the observer reports", picked, errPick)
+	}
+}
+
+// An Antigravity latest selection hides only the LCP binding of its own caller
+// scope. When a caller uses another caller's bare LCP hash as its explicit session,
+// a mixed lookup sees both bindings and reports "ambiguous".
+func TestLookupAffinityAntigravityLatestHidesOnlyOwnCallersLCP(t *testing.T) {
+	const model = "gpt-4o"
+	for _, sameCaller := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same caller=%t", sameCaller), func(t *testing.T) {
+			selector := NewSessionAffinitySelector(nil)
+			t.Cleanup(selector.Stop)
+			lcpScope := cliproxysession.CallerScope("lcp-owner-client-key")
+			lcpOwner := &Auth{ID: "lcp-account", Provider: "openai"}
+			lcpOwner.EnsureIndex()
+			opts := cliproxyexecutor.Options{
+				OriginalRequest: []byte(`{"messages":[{"role":"system","content":"lcp-scope-sys"},{"role":"user","content":"lcp-scope-user"}]}`),
+				Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: lcpScope},
+			}
+			if picked, errPick := selector.Pick(context.Background(), "openai", model, opts, []*Auth{lcpOwner}); errPick != nil || picked.ID != lcpOwner.ID {
+				t.Fatalf("LCP Pick() = %v, %v", picked, errPick)
+			}
+			lcpSessionID, _ := opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+			bareHash := strings.TrimPrefix(lcpSessionID, "lcp:v1:")
+			if bareHash == "" {
+				t.Fatal("the pick published no LCP session")
+			}
+
+			agScope := cliproxysession.CallerScope("ag-explicit-client-key")
+			if sameCaller {
+				agScope = lcpScope
+			}
+			id := cliproxysession.BoundSessionIdentity(bareHash)
+			key := sessionAffinityCacheKey("antigravity", id, model, agScope)
+			selector.cache.setSessionAliasesPreserveForeignOwners("ag-account", "antigravity", id, key, false, []string{key}, nil, agScope)
+
+			got, status := selector.LookupAffinity("mixed", model, bareHash)
+			if sameCaller && (got != "ag-account" || status != "bound") {
+				t.Fatalf("LookupAffinity() = (%q, %q), want the caller's latest ag-account over its own LCP binding", got, status)
+			}
+			if !sameCaller && status != "ambiguous" {
+				t.Fatalf("LookupAffinity() = (%q, %q), want ambiguous across the two callers", got, status)
+			}
+		})
+	}
+}
+
+// With rebind-on-models configured, an exact binding the lookup's filter drops (a
+// Claude credential's binding on a mixed route, for an Antigravity lookup) does not
+// resolve its caller scope, so the caller's Antigravity latest selection, which Pick
+// on Antigravity resolves to, is still reported.
+func TestLookupAffinityRebindOnModelsSkipsFilteredExactBinding(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
+	const model, otherModel = "claude-sonnet-4-6", "gemini-3-flash"
+	headers := http.Header{"X-Session-Id": {"ag-filtered-exact"}}
+	id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+	id = cliproxysession.BoundSessionIdentity(id)
+	if id == "" {
+		t.Fatal("test request did not provide an explicit session")
+	}
+	scope := cliproxysession.CallerScope("ag-filtered-exact-client-key")
+	agKey := sessionAffinityCacheKey("antigravity", id, otherModel, scope)
+	selector.cache.setSessionAliasesPreserveForeignOwners("ag-account", "antigravity", id, agKey, false, []string{agKey}, nil, scope)
+	mixedKey := sessionAffinityCacheKey("mixed", id, model, scope)
+	selector.cache.setSessionAliasesPreserveForeignOwners("claude-account", "claude", id, mixedKey, false, []string{mixedKey}, nil, scope)
+	// Keep each binding on its own credential after the later selection.
+	selector.cache.Set(agKey, "ag-account")
+	selector.cache.Set(mixedKey, "claude-account")
+
+	agOnly := func(authID string) bool { return authID == "ag-account" }
+	for _, rebindOnModels := range []bool{false, true} {
+		if rebindOnModels {
+			selector.SetRebindOnModels([]string{model})
+		}
+		if got, status := selector.LookupAffinity("antigravity", model, id, agOnly); got != "ag-account" || status != "bound" {
+			t.Fatalf("rebind-on-models=%t: LookupAffinity() = (%q, %q), want the latest ag-account", rebindOnModels, got, status)
+		}
+	}
+	opts := cliproxyexecutor.Options{Headers: headers, Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: scope}}
+	ag := &Auth{ID: "ag-account", Provider: "antigravity", Status: StatusActive}
+	if picked, errPick := selector.Pick(context.Background(), "antigravity", model, opts, []*Auth{ag}); errPick != nil || picked.ID != ag.ID {
+		t.Fatalf("Pick() = %v, %v; want the ag-account the observer reports", picked, errPick)
+	}
+}
+
+// A latest selection hides the LCP binding of its own caller scope also when
+// rebind-on-models makes the scope resolve through its exact binding: with the
+// exact binding and the latest selection on one credential, the setting does not
+// turn "bound" into "ambiguous" over that scope's LCP binding.
+func TestLookupAffinityRebindOnModelsKeepsLatestLCPHiding(t *testing.T) {
+	const model = "gpt-4o"
+	for _, rebindOnModels := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebind-on-models=%t", rebindOnModels), func(t *testing.T) {
+			selector := NewSessionAffinitySelector(nil)
+			t.Cleanup(selector.Stop)
+			if rebindOnModels {
+				selector.SetRebindOnModels([]string{model})
+			}
+			scope := cliproxysession.CallerScope("lcp-exact-client-key")
+			lcpOwner := &Auth{ID: "lcp-account", Provider: "openai"}
+			lcpOwner.EnsureIndex()
+			opts := cliproxyexecutor.Options{
+				OriginalRequest: []byte(`{"messages":[{"role":"system","content":"lcp-exact-sys"},{"role":"user","content":"lcp-exact-user"}]}`),
+				Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: scope},
+			}
+			if picked, errPick := selector.Pick(context.Background(), "openai", model, opts, []*Auth{lcpOwner}); errPick != nil || picked.ID != lcpOwner.ID {
+				t.Fatalf("LCP Pick() = %v, %v", picked, errPick)
+			}
+			lcpSessionID, _ := opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+			bareHash := strings.TrimPrefix(lcpSessionID, "lcp:v1:")
+			if bareHash == "" {
+				t.Fatal("the pick published no LCP session")
+			}
+			// The same caller's Antigravity selection on the mixed route is both its
+			// exact binding and its latest selection.
+			id := cliproxysession.BoundSessionIdentity(bareHash)
+			key := sessionAffinityCacheKey("mixed", id, model, scope)
+			selector.cache.setSessionAliasesPreserveForeignOwners("ag-account", "antigravity", id, key, false, []string{key}, nil, scope)
+
+			if got, status := selector.LookupAffinity("mixed", model, bareHash); got != "ag-account" || status != "bound" {
+				t.Fatalf("LookupAffinity() = (%q, %q), want ag-account over the caller's own LCP binding", got, status)
+			}
+		})
+	}
+}
+
+// A bare session ID stands for every prefixed session it may name. Within one caller
+// scope, the binding one of them resolves through hides only that session's other
+// binding: an exact binding of one session and an Antigravity latest selection of
+// another, on different credentials, keep a mixed bare lookup "ambiguous", as their
+// fully qualified lookups resolve to different credentials.
+func TestLookupAffinityBareSessionKeepsEachSessionsBinding(t *testing.T) {
+	const model, otherModel = "claude-sonnet-4-6", "gemini-3-flash"
+	const bare = "bare-two-sessions"
+	headerID, pckID := "header:"+bare, "pck:"+bare
+	for _, rebindOnModels := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebind-on-models=%t", rebindOnModels), func(t *testing.T) {
+			selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+			t.Cleanup(selector.Stop)
+			if rebindOnModels {
+				selector.SetRebindOnModels([]string{model})
+			}
+			scope := cliproxysession.CallerScope("bare-two-sessions-client-key")
+			exactKey := sessionAffinityCacheKey("mixed", headerID, model, scope)
+			selector.cache.setSessionAliasesPreserveForeignOwners("claude-account", "claude", headerID, exactKey, false, []string{exactKey}, nil, scope)
+			agKey := sessionAffinityCacheKey("antigravity", pckID, otherModel, scope)
+			selector.cache.setSessionAliasesPreserveForeignOwners("ag-account", "antigravity", pckID, agKey, false, []string{agKey}, nil, scope)
+
+			if got, status := selector.LookupAffinity("mixed", model, headerID); got != "claude-account" || status != "bound" {
+				t.Fatalf("LookupAffinity(%s) = (%q, %q), want bound to claude-account", headerID, got, status)
+			}
+			if got, status := selector.LookupAffinity("mixed", model, pckID); got != "ag-account" || status != "bound" {
+				t.Fatalf("LookupAffinity(%s) = (%q, %q), want bound to ag-account", pckID, got, status)
+			}
+			if got, status := selector.LookupAffinity("mixed", model, bare); status != "ambiguous" {
+				t.Fatalf("LookupAffinity(%s) = (%q, %q), want ambiguous across the two sessions", bare, got, status)
+			}
+		})
 	}
 }

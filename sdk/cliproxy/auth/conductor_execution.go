@@ -446,6 +446,9 @@ func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, 
 		if owner != "" {
 			opts.Metadata = cloneRequestMetadata(opts.Metadata)
 			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
+			// The provider fallback, resolved before this pin, must not run the
+			// continuation on a credential that cannot resolve its references.
+			recordCredentialPin(ctx)
 			return opts, nil
 		}
 	}

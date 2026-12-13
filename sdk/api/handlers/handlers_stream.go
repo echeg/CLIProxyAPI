@@ -154,7 +154,28 @@ func (h *BaseAPIHandler) HasAlternativeExecutionTarget(ctx context.Context, hand
 	if !ok {
 		return false
 	}
-	return h.AuthManager.HasAlternativeTargetForModel(target.Ctx, target.Providers, target.Model, target.Options, excludedAuthID)
+	return h.HasAlternativeTargetForPool(target, excludedAuthID)
+}
+
+// HasAlternativeTargetForPool reports whether a credential other than
+// excludedAuthID can serve a replay of the request target describes. The pool
+// options leave out the execution session, but a replay on the same downstream
+// session runs under it, and the owner of a continuation is resolved under it
+// (execution:<id> when the client sends no session ID of its own), so the check
+// gets it back from target.Ctx.
+func (h *BaseAPIHandler) HasAlternativeTargetForPool(target ExecutionPoolTarget, excludedAuthID string) bool {
+	if h == nil || h.AuthManager == nil {
+		return false
+	}
+	opts := target.Options
+	if executionSessionID := executionSessionIDFromContext(target.Ctx); executionSessionID != "" {
+		opts.Metadata = maps.Clone(opts.Metadata)
+		if opts.Metadata == nil {
+			opts.Metadata = make(map[string]any, 1)
+		}
+		opts.Metadata[coreexecutor.ExecutionSessionMetadataKey] = executionSessionID
+	}
+	return h.AuthManager.HasAlternativeTargetForModel(target.Ctx, target.Providers, target.Model, opts, excludedAuthID)
 }
 
 // ExecuteImageStreamWithAuthManager executes a streaming OpenAI-compatible image endpoint request.

@@ -152,13 +152,7 @@ func (s *responsesWebsocketActiveTurnDisconnectState) hasAlternativeTarget(h *Op
 		return false
 	}
 	if target := s.poolTarget.Load(); target != nil {
-		return h.AuthManager.HasAlternativeTargetForModel(
-			target.Ctx,
-			target.Providers,
-			target.Model,
-			target.Options,
-			failedAuthID,
-		)
+		return h.HasAlternativeTargetForPool(*target, failedAuthID)
 	}
 	return h.responsesWebsocketHasAlternativeReplayTarget(s.ctx, s.modelName, s.requestJSON, failedAuthID)
 }
@@ -849,9 +843,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	// credential, or one excluded by a hot-reloaded mode) and another target can
 	// serve the turn, and logs the release.
 	releasePolicyRejectedAuth := func(ctx context.Context, modelName string, rawJSON []byte, authID string) bool {
+		// The turn runs under the socket's execution session, which the alternative
+		// check needs to find the owner of a continuation.
 		if authID == "" || h.AuthManager == nil ||
 			h.AuthManager.RoutingPolicyAllowsAuth(ctx, authID) ||
-			!h.responsesWebsocketHasAlternativeReplayTarget(ctx, modelName, rawJSON, authID) {
+			!h.responsesWebsocketHasAlternativeReplayTarget(handlers.WithExecutionSessionID(ctx, passthroughSessionID), modelName, rawJSON, authID) {
 			return false
 		}
 		authIndex := ""

@@ -516,6 +516,492 @@ func TestAPIFallbackLegRunsOnlyOnFallbackProvider(t *testing.T) {
 	}
 }
 
+// A request that Antigravity owns never falls back to the API leg, which would
+// replay it on a credential that cannot serve it:
+//   - a continuationToken, pinned to its issuing credential inside the primary leg;
+//   - a keepalive, which selection refuses without a binding instead of running
+//     it elsewhere;
+//   - material that upstream's credential tracker, shared by both legs, binds to
+//     the Antigravity credential the primary leg tried (an aicode
+//     continuationToken, a thought signature).
+//
+// A token count pins no continuation and is no keepalive, so a keepalive count
+// that no Antigravity credential served falls back like a plain request; once a
+// count tried an Antigravity credential, the tracker holds it too. A plain
+// request still falls back on every path.
+func TestAPIFallbackSkipsAntigravityBoundRequests(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, tc := range []struct {
+		name         string
+		payload      string
+		keepalive    bool
+		wantFallback bool
+	}{
+		{name: "plain", payload: `{"contents":[]}`, wantFallback: true},
+		{name: "continuation", payload: `{"continuationToken":"%s"}`},
+		{name: "aicode continuation", payload: `{"request":{"aicode":{"continuationToken":"cont-private"}}}`},
+		{name: "thought signature", payload: `{"contents":[{"role":"model","parts":[{"thoughtSignature":"private"}]}]}`},
+		{name: "keepalive", payload: `{"labels":{"prompt_cache_keep_alive":"true"},"contents":[]}`, keepalive: true},
+	} {
+		for _, path := range []string{"execute", "count", "stream"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				f := newAPIFallbackFixture(t, "claude", 0, nil)
+				agID := t.Name() + "-antigravity"
+				agCalls := 0
+				f.m.RegisterExecutor(&claudeFallbackExecutor{provider: "antigravity", run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					agCalls++
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "issuer down"}
+				}})
+				registry.GetGlobalRegistry().RegisterClient(agID, "antigravity", []*registry.ModelInfo{{ID: apiFallbackModel}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(agID) })
+				if _, errRegister := f.m.Register(WithSkipPersist(context.Background()), &Auth{ID: agID, Provider: "antigravity", Status: StatusActive}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				const caller = "antigravity-continuation-fallback-caller"
+				opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: caller}}
+				payload := tc.payload
+				if strings.Contains(payload, "%s") {
+					token := "cont-token-" + uuid.NewString()
+					scope := cliproxysession.AntigravityContinuationCallerScope("", opts.Metadata)
+					cliproxysession.RememberAntigravityContinuationAuth(scope, token, agID)
+					payload = fmt.Sprintf(payload, token)
+				}
+				req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(payload)}
+				_, err := runFallbackPath(context.Background(), f.m, path, []string{"antigravity", "claude"}, req, opts)
+				// Selection refuses an unbound keepalive before any credential is tried.
+				if (agCalls > 0) == tc.keepalive {
+					t.Fatalf("Antigravity calls = %d, want tried %t (err %v)", agCalls, !tc.keepalive, err)
+				}
+				apiCalls := countKind(f.calls, AuthKindAPIKey)
+				if tc.wantFallback || (tc.keepalive && path == "count") {
+					if apiCalls != 1 || err != nil {
+						t.Fatalf("API key calls = %d, err = %v; want the API fallback", apiCalls, err)
+					}
+					return
+				}
+				// The client gets the primary leg's own error: the issuer's 503, or the
+				// selection error of a refused keepalive.
+				if apiCalls != 0 || err == nil || (!tc.keepalive && statusCodeFromError(err) != http.StatusServiceUnavailable) {
+					t.Fatalf("API key calls = %d, err = %v; want no fallback and the primary error", apiCalls, err)
+				}
+			})
+		}
+	}
+}
+
+// continuationOwnerExecutor resolves an opaque item reference to the credential
+// that issued it, as the Copilot executor does for a Fusion continuation.
+// It runs under a neutral provider name: withContinuationAuth asks every listed
+// executor, and the Copilot provider adds selection rules of its own.
+const continuationOwnerProvider = "continuation-owner"
+
+type continuationOwnerExecutor struct {
+	*claudeFallbackExecutor
+	owner string
+}
+
+func (e *continuationOwnerExecutor) ContinuationAuth(_ context.Context, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (string, error) {
+	if strings.Contains(string(req.Payload), "item_reference") {
+		return e.owner, nil
+	}
+	return "", nil
+}
+
+// A continuation that execution pins to the credential owning its item
+// references never falls back, although the pin is set inside the primary leg,
+// after the fallback was resolved: the API leg cannot resolve those references.
+// The same request without a reference still falls back.
+func TestAPIFallbackSkipsContinuationPinnedInPrimaryLeg(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, path := range []string{"execute", "count", "stream"} {
+		for _, reference := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/reference=%t", path, reference), func(t *testing.T) {
+				f := newAPIFallbackFixture(t, "claude", 0, nil)
+				ownerID := t.Name() + "-owner"
+				ownerCalls := 0
+				f.m.RegisterExecutor(&continuationOwnerExecutor{owner: ownerID, claudeFallbackExecutor: &claudeFallbackExecutor{provider: continuationOwnerProvider, run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					ownerCalls++
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "owner down"}
+				}}})
+				registry.GetGlobalRegistry().RegisterClient(ownerID, continuationOwnerProvider, []*registry.ModelInfo{{ID: apiFallbackModel}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(ownerID) })
+				if _, errRegister := f.m.Register(WithSkipPersist(context.Background()), &Auth{ID: ownerID, Provider: continuationOwnerProvider, Status: StatusActive}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				payload := `{"input":[{"role":"user","content":"next"}]}`
+				if reference {
+					payload = `{"input":[{"type":"item_reference","id":"item-1"},{"role":"user","content":"next"}]}`
+				}
+				req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(payload)}
+				_, err := runFallbackPath(context.Background(), f.m, path, []string{continuationOwnerProvider, "claude"}, req, cliproxyexecutor.Options{})
+				if ownerCalls == 0 {
+					t.Fatalf("the owning credential was never tried (err %v)", err)
+				}
+				apiCalls := countKind(f.calls, AuthKindAPIKey)
+				if reference && (apiCalls != 0 || statusCodeFromError(err) != http.StatusServiceUnavailable) {
+					t.Fatalf("pinned continuation: API key calls = %d, err = %v; want no fallback and the owner's 503", apiCalls, err)
+				}
+				if !reference && (apiCalls != 1 || err != nil) {
+					t.Fatalf("no reference: API key calls = %d, err = %v; want the API fallback", apiCalls, err)
+				}
+			})
+		}
+	}
+}
+
+// A Claude -> Codex fallback in mode always skips the primary leg, so it first asks
+// the listed providers who owns the request's continuation: a continuation with an
+// owner runs on it, without the Codex leg, which cannot resolve its references. The
+// same request without a reference still goes straight to Codex.
+func TestAlwaysFallbackKeepsContinuationOnOwner(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, path := range []string{"execute", "count", "stream"} {
+		for _, reference := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/reference=%t", path, reference), func(t *testing.T) {
+				m, calls, _, _ := fallbackTestManager(t, "always", nil)
+				ownerID := t.Name() + "-owner"
+				m.RegisterExecutor(&continuationOwnerExecutor{owner: ownerID, claudeFallbackExecutor: &claudeFallbackExecutor{provider: continuationOwnerProvider, run: func(a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					*calls = append(*calls, a.Provider)
+					return cliproxyexecutor.Response{Payload: []byte("owner")}, nil
+				}}})
+				registry.GetGlobalRegistry().RegisterClient(ownerID, continuationOwnerProvider, []*registry.ModelInfo{{ID: "claude-opus-5"}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(ownerID) })
+				if _, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{ID: ownerID, Provider: continuationOwnerProvider, Status: StatusActive}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				payload := `{"input":[{"role":"user","content":"next"}]}`
+				if reference {
+					payload = `{"input":[{"type":"item_reference","id":"item-1"},{"role":"user","content":"next"}]}`
+				}
+				req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload)}
+				body, err := runFallbackPath(fallbackProfileContext("always", "gpt-6-astra"), m, path, []string{continuationOwnerProvider, "claude"}, req, cliproxyexecutor.Options{})
+				want, wantBody := []string{"codex"}, "fallback"
+				if reference {
+					want, wantBody = []string{continuationOwnerProvider}, "owner"
+				}
+				if err != nil || body != wantBody || !reflect.DeepEqual(*calls, want) {
+					t.Fatalf("body = %q, err = %v, calls = %v; want %q from %v", body, err, *calls, wantBody, want)
+				}
+			})
+		}
+	}
+}
+
+// onceOwnerExecutor resolves the continuation's owner on the first lookup only, as a
+// reference that turns ambiguous right after does.
+type onceOwnerExecutor struct {
+	*claudeFallbackExecutor
+	owner   string
+	lookups int
+}
+
+func (e *onceOwnerExecutor) ContinuationAuth(context.Context, cliproxyexecutor.Request, cliproxyexecutor.Options) (string, error) {
+	e.lookups++
+	if e.lookups == 1 {
+		return e.owner, nil
+	}
+	return "", nil
+}
+
+// Mode always decides on one owner lookup: a continuation it finds an owner for runs
+// on that owner, also when a later lookup would no longer find one, instead of an
+// ordinary Claude subscription, which neither routing decision allows.
+func TestAlwaysFallbackPinsOwnerItResolved(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, path := range []string{"execute", "count", "stream"} {
+		t.Run(path, func(t *testing.T) {
+			m, calls, _, _ := fallbackTestManager(t, "always", nil)
+			ownerID := t.Name() + "-owner"
+			owner := &onceOwnerExecutor{owner: ownerID, claudeFallbackExecutor: &claudeFallbackExecutor{provider: continuationOwnerProvider, run: func(a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				*calls = append(*calls, a.Provider)
+				return cliproxyexecutor.Response{Payload: []byte("owner")}, nil
+			}}}
+			m.RegisterExecutor(owner)
+			registry.GetGlobalRegistry().RegisterClient(ownerID, continuationOwnerProvider, []*registry.ModelInfo{{ID: "claude-opus-5"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(ownerID) })
+			if _, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{ID: ownerID, Provider: continuationOwnerProvider, Status: StatusActive}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(`{"input":[{"type":"item_reference","id":"item-1"},{"role":"user","content":"next"}]}`)}
+			body, err := runFallbackPath(fallbackProfileContext("always", "gpt-6-astra"), m, path, []string{continuationOwnerProvider, "claude"}, req, cliproxyexecutor.Options{})
+			if err != nil || body != "owner" || !reflect.DeepEqual(*calls, []string{continuationOwnerProvider}) || owner.lookups != 1 {
+				t.Fatalf("body = %q, err = %v, calls = %v, lookups = %d; want the owner after one lookup", body, err, *calls, owner.lookups)
+			}
+		})
+	}
+}
+
+// A session with cross-account history on Antigravity stays on its credential:
+// when that credential is unavailable, Pick refuses the mixed route before any
+// credential is tried, and crossAccountPinned, which the provider fallback reads,
+// reports the session held, so the fallback does not move it to another credential
+// either. A rebind-on never refusal holds nothing, since the profile's fallback still
+// serves that session.
+func TestCrossAccountRefusalHoldsSession(t *testing.T) {
+	for _, rebindOn := range []string{SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
+		for _, mode := range []string{"explicit", "fallback-identifier"} {
+			t.Run(rebindOn+"/"+mode, func(t *testing.T) {
+				selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}, TTL: time.Hour, RebindOn: rebindOn})
+				t.Cleanup(selector.Stop)
+				first := &Auth{ID: "ag-a", Provider: "antigravity", Status: StatusActive}
+				second := &Auth{ID: "ag-b", Provider: "antigravity", Status: StatusActive}
+				claude := &Auth{ID: "claude-z", Provider: "claude", Status: StatusActive}
+				turn := 0
+				pick := func(ctx context.Context, auths ...*Auth) (*Auth, error) {
+					t.Helper()
+					turn++
+					opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"cross-account-pin"}}, Metadata: map[string]any{}}
+					if mode == "fallback-identifier" {
+						opts = cliproxyexecutor.Options{OriginalRequest: []byte(fmt.Sprintf(`{"conversation":{"id":"conv-pin"},"prompt_cache_key":"bucket-%d"}`, turn)), Metadata: map[string]any{}}
+					}
+					picked, errPick := selector.Pick(ctx, "mixed", "model", opts, auths)
+					if errPick == nil && picked != nil {
+						selector.OnResult(Result{AuthID: picked.ID, Provider: picked.Provider, Model: "model", Success: true, Options: opts})
+					}
+					return picked, errPick
+				}
+				if picked, errPick := pick(context.Background(), first, second, claude); errPick != nil || picked.ID != first.ID {
+					t.Fatalf("first Pick() = %v, %v; want %s", picked, errPick, first.ID)
+				}
+				// The bound credential drops out of the candidates; the other Antigravity
+				// account stays, so the route is an Antigravity one.
+				others := []*Auth{second, claude}
+				if rebindOn == SessionAffinityRebindOnQuota {
+					// The session moves to the second account, which gives it cross-account history.
+					if picked, errPick := pick(context.Background(), second, claude); errPick != nil || picked.ID != second.ID {
+						t.Fatalf("cross-account Pick() = %v, %v; want %s", picked, errPick, second.ID)
+					}
+					others = []*Auth{first, claude}
+				}
+				wantPinned := rebindOn == SessionAffinityRebindOnQuota
+				held := func(auths ...*Auth) bool {
+					t.Helper()
+					opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"cross-account-pin"}}, Metadata: map[string]any{}}
+					if mode == "fallback-identifier" {
+						opts = cliproxyexecutor.Options{OriginalRequest: []byte(fmt.Sprintf(`{"conversation":{"id":"conv-pin"},"prompt_cache_key":"bucket-%d"}`, turn+1)), Metadata: map[string]any{}}
+					}
+					boundID, pinned := selector.crossAccountPinned(context.Background(), "mixed", "model", opts, auths)
+					if pinned && boundID != second.ID {
+						t.Fatalf("session held on %q, want the binding's %s", boundID, second.ID)
+					}
+					return pinned
+				}
+				if pinned := held(others...); pinned != wantPinned {
+					t.Fatalf("session held before the refusal = %t, want %t", pinned, wantPinned)
+				}
+				if picked, errPick := pick(context.Background(), others...); errPick == nil {
+					t.Fatalf("Pick() = %s, want the bound credential refused", picked.ID)
+				}
+				// A refusal leaves the binding as it was, so the session stays held, also
+				// on a pool with nothing available, which fails before that refusal.
+				var cooling []*Auth
+				for _, auth := range []*Auth{first, second, claude} {
+					clone := auth.Clone()
+					coolReserveAuth(clone, time.Now().Add(time.Hour))
+					cooling = append(cooling, clone)
+				}
+				if pinned := held(cooling...); pinned != wantPinned {
+					t.Fatalf("session held on a cooling pool = %t, want %t", pinned, wantPinned)
+				}
+				if picked, errPick := pick(context.Background(), cooling...); errPick == nil {
+					t.Fatalf("Pick() = %s on a cooling pool, want an error", picked.ID)
+				}
+			})
+		}
+	}
+}
+
+// A pool with nothing available fails before Pick reaches its refusal of a session
+// with Antigravity cross-account history, so selection records the credential pin
+// itself: the API fallback does not serve that session either, and the client gets
+// the pool's cooldown. A session without that history still falls back, and so does
+// a token count, which Pick serves without the session.
+func TestAPIFallbackSkipsCrossAccountSessionOnCoolingPool(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, crossAccount := range []bool{true, false} {
+		for _, path := range []string{"execute", "count", "stream"} {
+			t.Run(fmt.Sprintf("%s/cross-account=%t", path, crossAccount), func(t *testing.T) {
+				f := newAPIFallbackFixture(t, "claude", 1, nil)
+				selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: NewPipelineSelector(f.m.SharedSelection), TTL: time.Hour, RebindOn: SessionAffinityRebindOnQuota})
+				t.Cleanup(selector.Stop)
+				f.m.SetSelector(selector)
+				f.m.RegisterExecutor(&claudeFallbackExecutor{provider: "antigravity", run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					t.Error("a cooling Antigravity credential was tried")
+					return cliproxyexecutor.Response{}, nil
+				}})
+				agIDs := []string{t.Name() + "-ag-a", t.Name() + "-ag-b"}
+				for _, id := range agIDs {
+					registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: apiFallbackModel}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+					if _, errRegister := f.m.Register(WithSkipPersist(context.Background()), &Auth{ID: id, Provider: "antigravity", Status: StatusActive}); errRegister != nil {
+						t.Fatal(errRegister)
+					}
+				}
+				// Every primary credential cools down; the API key stays available.
+				f.m.mu.Lock()
+				for _, id := range append(slices.Clone(agIDs), f.oauthIDs...) {
+					coolReserveAuth(f.m.auths[id], time.Now().Add(time.Hour))
+				}
+				f.m.mu.Unlock()
+				headers := http.Header{"X-Session-Id": {"cooling-cross-account"}}
+				id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+				id = cliproxysession.BoundSessionIdentity(id)
+				if id == "" {
+					t.Fatal("test request did not provide an explicit session")
+				}
+				key := sessionAffinityCacheKey("mixed", id, apiFallbackModel, "")
+				selector.cache.setSessionAliasesPreserveForeignOwners(agIDs[0], "antigravity", id, key, crossAccount, []string{key}, nil, "")
+
+				req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(`{"contents":[]}`)}
+				_, err := runFallbackPath(context.Background(), f.m, path, []string{"antigravity", "claude"}, req, cliproxyexecutor.Options{Headers: headers})
+				apiCalls := countKind(f.calls, AuthKindAPIKey)
+				if crossAccount && path != "count" {
+					if apiCalls != 0 || statusCodeFromError(err) != http.StatusTooManyRequests {
+						t.Fatalf("API key calls = %d, err = %v; want no fallback and the pool's cooldown", apiCalls, err)
+					}
+					return
+				}
+				if apiCalls != 1 || err != nil {
+					t.Fatalf("API key calls = %d, err = %v; want the API fallback", apiCalls, err)
+				}
+			})
+		}
+	}
+}
+
+// A session already moved across Antigravity accounts is served on its binding while
+// that credential is available. When the credential then fails and the round ends
+// without another selection (max-retry-credentials 1), the binding still holds the
+// session, so the API fallback does not serve it and the client gets the credential's
+// own error. Without that history the failure releases the binding and the request
+// falls back.
+func TestAPIFallbackSkipsCrossAccountSessionAfterBoundFailure(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, crossAccount := range []bool{true, false} {
+		for _, path := range []string{"execute", "stream"} {
+			t.Run(fmt.Sprintf("%s/cross-account=%t", path, crossAccount), func(t *testing.T) {
+				f := newAPIFallbackFixture(t, "claude", 1, nil)
+				f.m.SetRetryConfig(0, 0, 1)
+				selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: NewPipelineSelector(f.m.SharedSelection), TTL: time.Hour, RebindOn: SessionAffinityRebindOnQuota})
+				t.Cleanup(selector.Stop)
+				f.m.SetSelector(selector)
+				agIDs := []string{t.Name() + "-ag-a", t.Name() + "-ag-b"}
+				var agCalls []string
+				f.m.RegisterExecutor(&claudeFallbackExecutor{provider: "antigravity", run: func(a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					agCalls = append(agCalls, a.ID)
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "bound account down"}
+				}})
+				for _, id := range agIDs {
+					registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: apiFallbackModel}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+					if _, errRegister := f.m.Register(WithSkipPersist(context.Background()), &Auth{ID: id, Provider: "antigravity", Status: StatusActive}); errRegister != nil {
+						t.Fatal(errRegister)
+					}
+				}
+				headers := http.Header{"X-Session-Id": {"bound-failure-cross-account"}}
+				id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+				id = cliproxysession.BoundSessionIdentity(id)
+				if id == "" {
+					t.Fatal("test request did not provide an explicit session")
+				}
+				// The session is bound to the second account, available.
+				key := sessionAffinityCacheKey("mixed", id, apiFallbackModel, "")
+				selector.cache.setSessionAliasesPreserveForeignOwners(agIDs[1], "antigravity", id, key, crossAccount, []string{key}, nil, "")
+
+				req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(`{"contents":[]}`)}
+				_, err := runFallbackPath(context.Background(), f.m, path, []string{"antigravity", "claude"}, req, cliproxyexecutor.Options{Headers: headers})
+				if !reflect.DeepEqual(agCalls, []string{agIDs[1]}) {
+					t.Fatalf("Antigravity calls = %v, want only the bound %s", agCalls, agIDs[1])
+				}
+				apiCalls := countKind(f.calls, AuthKindAPIKey)
+				if crossAccount {
+					if apiCalls != 0 || statusCodeFromError(err) != http.StatusServiceUnavailable {
+						t.Fatalf("API key calls = %d, err = %v; want no fallback and the bound credential's 503", apiCalls, err)
+					}
+					return
+				}
+				if apiCalls != 1 || err != nil {
+					t.Fatalf("API key calls = %d, err = %v; want the API fallback", apiCalls, err)
+				}
+			})
+		}
+	}
+}
+
+// Pick reads a session's Antigravity binding only while an Antigravity credential is
+// among its candidates. With every Antigravity account cooling, it serves the session on
+// a Claude subscription, so when that attempt fails and the round ends
+// (max-retry-credentials 1), the session's cross-account Antigravity history, made for
+// another model, does not hold it: the API fallback serves it, as without that history.
+// Once an Antigravity account is available again, the history holds the session.
+func TestAPIFallbackServesCrossAccountSessionWhileAntigravityCools(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, path := range []string{"execute", "stream"} {
+		t.Run(path, func(t *testing.T) {
+			f := newAPIFallbackFixture(t, "claude", 2, nil)
+			f.m.SetRetryConfig(0, 0, 1)
+			f.primaryErr = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "subscription down"}
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: NewPipelineSelector(f.m.SharedSelection), TTL: time.Hour, RebindOn: SessionAffinityRebindOnQuota})
+			t.Cleanup(selector.Stop)
+			f.m.SetSelector(selector)
+			f.m.RegisterExecutor(&claudeFallbackExecutor{provider: "antigravity", run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				t.Error("a cooling Antigravity credential was tried")
+				return cliproxyexecutor.Response{}, nil
+			}})
+			agIDs := []string{t.Name() + "-ag-a", t.Name() + "-ag-b"}
+			for _, id := range agIDs {
+				registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: apiFallbackModel}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+				if _, errRegister := f.m.Register(WithSkipPersist(context.Background()), &Auth{ID: id, Provider: "antigravity", Status: StatusActive}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			f.m.mu.Lock()
+			for _, id := range agIDs {
+				coolReserveAuth(f.m.auths[id], time.Now().Add(time.Hour))
+			}
+			f.m.mu.Unlock()
+			headers := http.Header{"X-Session-Id": {"cooling-antigravity-cross-account"}}
+			id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+			id = cliproxysession.BoundSessionIdentity(id)
+			if id == "" {
+				t.Fatal("test request did not provide an explicit session")
+			}
+			key := sessionAffinityCacheKey("antigravity", id, "cooling-antigravity-other-model", "")
+			selector.cache.setSessionAliasesPreserveForeignOwners(agIDs[0], "antigravity", id, key, true, []string{key}, nil, "")
+
+			req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(`{"contents":[]}`)}
+			_, err := runFallbackPath(context.Background(), f.m, path, []string{"antigravity", "claude"}, req, cliproxyexecutor.Options{Headers: headers})
+			if oauthCalls, apiCalls := countKind(f.calls, AuthKindOAuth), countKind(f.calls, AuthKindAPIKey); oauthCalls != 1 || apiCalls != 1 || err != nil {
+				t.Fatalf("subscription calls = %d, API key calls = %d, err = %v; want one failed subscription, then the API fallback", oauthCalls, apiCalls, err)
+			}
+			f.m.mu.Lock()
+			f.m.auths[agIDs[1]].Quota = QuotaState{}
+			f.m.mu.Unlock()
+			if !f.m.sessionCrossAccountPinned(context.Background(), []string{"antigravity", "claude"}, req, cliproxyexecutor.Options{Headers: headers}) {
+				t.Fatal("an Antigravity account is available: want the session held")
+			}
+		})
+	}
+}
+
+// A token count pins no Antigravity continuation, so a count that carries a
+// continuationToken still falls back when no Antigravity credential was tried.
+func TestAPIFallbackCountKeepsFallbackWithAntigravityToken(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	f := newAPIFallbackFixture(t, "claude", 1, nil)
+	f.primaryErr = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "subscription down"}
+	f.m.RegisterExecutor(&claudeFallbackExecutor{provider: "antigravity", run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+		t.Error("no Antigravity credential is registered")
+		return cliproxyexecutor.Response{}, nil
+	}})
+	req := cliproxyexecutor.Request{Model: apiFallbackModel, Payload: []byte(`{"continuationToken":"cont-token-count"}`)}
+	body, err := runFallbackPath(context.Background(), f.m, "count", []string{"antigravity", "claude"}, req, cliproxyexecutor.Options{})
+	if err != nil || body != "api" || countKind(f.calls, AuthKindAPIKey) != 1 || countKind(f.calls, AuthKindOAuth) != 1 {
+		t.Fatalf("count = %q, %v, calls %v; want the subscription, then the API fallback", body, err, f.calls)
+	}
+}
+
 // Fallback mode always applies only to target codex: target api always runs
 // the primary leg first.
 func TestAPIFallbackIgnoresAlwaysMode(t *testing.T) {
@@ -556,6 +1042,16 @@ func TestProviderFallbackForResolution(t *testing.T) {
 		{name: "required kind", ctx: withRequiredAuthKind(profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), AuthKindOAuth), providers: []string{"claude"}},
 		{name: "credential policy", ctx: withCredentialPolicy(profileCtx(internalconfig.ProviderRoutingConfig{}, apiCodex), "api-key"), providers: []string{"codex"}},
 		{name: "pinned", ctx: profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), providers: []string{"claude"}, opts: cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "pinned"}}},
+		{name: "antigravity continuation", ctx: profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), providers: []string{"antigravity", "claude"}, opts: cliproxyexecutor.Options{OriginalRequest: []byte(`{"continuationToken":"tok"}`)}},
+		{name: "continuation token without antigravity", ctx: profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), providers: []string{"claude"}, opts: cliproxyexecutor.Options{OriginalRequest: []byte(`{"continuationToken":"tok"}`)}, wantProvider: "claude", wantType: "api"},
+		{name: "count with continuation token", ctx: context.WithValue(profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), countRequestContextKey{}, true), providers: []string{"antigravity", "claude"}, opts: cliproxyexecutor.Options{OriginalRequest: []byte(`{"continuationToken":"tok"}`)}, wantProvider: "claude", wantType: "api"},
+		{name: "antigravity keepalive", ctx: profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), providers: []string{"antigravity", "claude"}, opts: cliproxyexecutor.Options{OriginalRequest: []byte(`{"request":{"labels":{"prompt_cache_keep_alive":"true"}}}`)}},
+		{name: "count with keepalive", ctx: context.WithValue(profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), countRequestContextKey{}, true), providers: []string{"antigravity", "claude"}, opts: cliproxyexecutor.Options{OriginalRequest: []byte(`{"request":{"labels":{"prompt_cache_keep_alive":"true"}}}`)}, wantProvider: "claude", wantType: "api"},
+		{name: "continuation pinned in primary leg", ctx: func() context.Context {
+			ctx := withCredentialPinRecord(profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}))
+			recordCredentialPin(ctx)
+			return ctx
+		}(), providers: []string{"claude"}},
 		{name: "fallback leg", ctx: withRoutingFallbackLeg(profileCtx(apiClaude, internalconfig.ProviderRoutingConfig{}), "api"), providers: []string{"claude"}},
 		{name: "no profile", ctx: context.Background(), providers: []string{"claude"}},
 	} {
