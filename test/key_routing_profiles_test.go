@@ -250,3 +250,75 @@ func TestKeyRoutingProfilesShareOnePool(t *testing.T) {
 		}
 	})
 }
+
+// A key profile resolved in the public Execute stays in force for the retry: when
+// the preferred credential fails, the retry's selection still runs under the key's
+// profile and is logged with its key hash, not under the shared profile.
+func TestKeyRoutingProfileCarriedThroughRetries(t *testing.T) {
+	const (
+		key   = "sk-integration-retry-key"
+		model = "claude-retry-model"
+	)
+	savedHooks := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		savedHooks[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewLocal(log.StandardLogger())
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(savedHooks) })
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.SetSelector(coreauth.NewPipelineSelector(manager.SharedSelection))
+	claude := &perAuthExecutor{provider: "claude"}
+	manager.RegisterExecutor(claude)
+
+	id := func(suffix string) string { return t.Name() + "-" + suffix }
+	indexes := map[string]string{}
+	for _, name := range []string{"claude-1", "claude-2"} {
+		authID := id(name)
+		registry.GetGlobalRegistry().RegisterClient(authID, "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+		registered, errRegister := manager.Register(coreauth.WithSkipPersist(context.Background()), &coreauth.Auth{
+			ID: authID, Provider: "claude", Status: coreauth.StatusActive,
+			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
+			Metadata:   map[string]any{"access_token": "test-token"},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		indexes[authID] = registered.Index
+	}
+	manager.SetConfig(&config.Config{
+		SDKConfig: config.SDKConfig{APIKeys: []string{key}},
+		Routing: config.RoutingConfig{
+			KeyProfiles: map[string]*config.RoutingProfile{
+				key: {
+					PreferredAccounts: map[string]string{"claude": indexes[id("claude-1")]},
+					Selection:         config.SelectionConfig{Primary: config.SelectionPriority, Tiebreak: config.SelectionFillFirst},
+				},
+			},
+		},
+	})
+	claude.setFailing(id("claude-1"))
+
+	if _, errExecute := manager.Execute(keyRequestContext(t, key), []string{"claude"}, coreexecutor.Request{Model: model}, coreexecutor.Options{}); errExecute != nil {
+		t.Fatalf("Execute() error = %v", errExecute)
+	}
+	calls, _ := claude.takeCalls()
+	if want := []string{id("claude-1"), id("claude-2")}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("claude calls = %v, want the preferred credential then the retry %v", calls, want)
+	}
+	var stages []any
+	for _, entry := range hook.AllEntries() {
+		if entry.Message != "Routing profile selection" {
+			continue
+		}
+		if entry.Data["routing_key"] != config.KeyHashPrefix(key) {
+			t.Fatalf("selection logged routing_key %v, want the key's hash", entry.Data["routing_key"])
+		}
+		stages = append(stages, entry.Data["routing_stage"])
+	}
+	if want := []any{"preferred", "pipeline"}; !reflect.DeepEqual(stages, want) {
+		t.Fatalf("profile selection stages = %v, want %v", stages, want)
+	}
+}

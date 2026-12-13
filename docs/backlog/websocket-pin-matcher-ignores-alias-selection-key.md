@@ -1,37 +1,32 @@
-# Responses websocket drops a pin that selection accepts through an OAuth alias
+# Responses websocket checks a pinned alias credential on the wrong model
 
 - found: 2026-11-19, plan: 20261119-provider-disable-in-profiles, phase: evaluation
+- narrowed: 2026-12-12, plan: 20261212-merge-upstream-v8-1-23, phase: internal review
 - severity: minor
 - area: sdk/api/handlers/openai/openai_responses_websocket_session.go
 
-The Responses websocket matches a credential to the turn's model by the literal
-base model. `responsesWebsocketPinnedAuthMatchesModel`
-(`sdk/api/handlers/openai/openai_responses_websocket_session.go:148`) requires
-`ClientSupportsModel(auth.ID, modelKey)` (`:166`) and checks availability for
-`modelKey` (`:159`). The capability check `responsesWebsocketAuthMatchesModel`
-(`:203`, used by `responsesWebsocketAvailableAuthsForModel`) does the same (`:211`,
-`:214`). Credential selection is more lenient. `authSupportsRouteModel`
-(`sdk/cliproxy/auth/conductor_selection.go:1529`) also accepts a credential that
-registers the model its OAuth alias or prefix maps the request to. It then checks
-cooldown for that model (`selectionModelForAuth`, `conductor_selection.go:903`).
+Upstream v8.1.23 (086f20f9f) made the websocket matcher accept a credential that
+registers the turn's exact model: `responsesWebsocketAuthMatchesModel`
+(`sdk/api/handlers/openai/openai_responses_websocket_session.go:202`, the exact
+branch at `:215`), which the pin matcher
+`responsesWebsocketPinnedAuthMatchesModel` (`:154`) uses outside Home. A
+credential with a forked alias `x(high)` for `y` registers `x(high)`, so its pin
+is no longer dropped for not registering `x`.
 
-Failure: a websocket-capable Codex credential has a forked alias `x(high)` for `y`,
-so it registers `x(high)` and `y` but not `x`. A turn for `x(high)` runs on it,
-over the upstream websocket, and the session pins it. On the next turn the matcher
-rejects the pin (`openai_responses_websocket.go:811`) because the credential does
-not register `x`, and the remembered-pin restore rejects it the same way. A
-`previous_response_id` turn then closes with "upstream requires HTTP replay"
-(`openai_responses_websocket.go:864`), although the original upstream could still
-serve it.
-
-This predates the provider-disable plan. On main an explicit `x(high)` request
-hits it, and so does the unfiltered `model: auto`, which counts `x(high)` on its own
-registration. The plan only changed which model filtered `auto` resolves to. It
-did not change how the websocket matches a credential to a model.
+What remains: the matcher checks availability for the name the credential
+registers (`x(high)`, or the base model), while credential selection checks
+cooldown for the model the alias maps the request to (`selectionModelForAuth`,
+`sdk/cliproxy/auth/conductor_models.go:308`, here `y`). When `y` cools down
+while `x(high)` does not, the websocket keeps a pin that selection rejects, and
+the turn fails over or errors at execution instead of the pin being released at
+turn start. In the reverse case the websocket drops a pin that selection still
+accepts.
 
 Suggested fix direction: export a Manager check that reproduces selection for
-one auth: `authSupportsRouteModel` plus
+one auth: `authSupportsRouteModel`
+(`sdk/cliproxy/auth/conductor_selection.go:1742`) plus
 `IsAuthAvailableForModel(auth, selectionModelForAuth(auth, model), now)`. Use it
-in the non-Home branch of the pin matcher and in `responsesWebsocketAuthMatchesModel`.
-Keep the Home runtime comparison of model keys. Add a websocket test with a forked
-suffixed alias and a `previous_response_id` follow-up turn.
+in the non-Home branch of the pin matcher and in
+`responsesWebsocketAuthMatchesModel`. Keep the Home runtime comparison of model
+keys. Add a websocket test where a forked suffixed alias's upstream model cools
+down between two turns.

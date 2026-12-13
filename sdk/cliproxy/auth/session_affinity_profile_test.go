@@ -464,8 +464,9 @@ func TestSessionAffinityPipelineBindingOutranksLaterPreference(t *testing.T) {
 }
 
 // Explicit identities such as prompt_cache_key are chosen by the client and can
-// repeat across keys. A binding made under one key profile must not route another
-// key profile, while keys on the shared profile keep sharing bindings.
+// repeat across keys. Bindings are scoped per caller (upstream callerScope, derived
+// from the client key), so a binding made under one key does not route another
+// key, and each key's profile preference still decides its own new binding.
 func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 	selector := stickyProfileSelector(t, time.Hour, internalconfig.SelectionConfig{Primary: internalconfig.SelectionReserves, Tiebreak: internalconfig.SelectionRoundRobin})
 	authA := &Auth{ID: "auth-a", Provider: "codex", Index: "idx-a"}
@@ -473,9 +474,12 @@ func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 	auths := []*Auth{authA, authB}
 	keyA := withRoutingProfile(context.Background(), &routingProfile{keyHash: "key-a", fromKey: true, sticky: true, preferred: map[string]string{"codex": "idx-a"}})
 	keyB := withRoutingProfile(context.Background(), &routingProfile{keyHash: "key-b", fromKey: true, sticky: true, preferred: map[string]string{"codex": "idx-b"}})
-	pick := func(ctx context.Context) (*Auth, cliproxyexecutor.Options) {
+	scopeA := cliproxysession.CallerScope("client-key-a")
+	scopeB := cliproxysession.CallerScope("client-key-b")
+	pick := func(ctx context.Context, callerScope, session string) (*Auth, cliproxyexecutor.Options) {
 		t.Helper()
-		opts := stickyProfileOptions("explicit", "shared-session")
+		opts := stickyProfileOptions("explicit", session)
+		opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = callerScope
 		auth, errPick := selector.Pick(ctx, "codex", stickyProfileModel, opts, auths)
 		if errPick != nil {
 			t.Fatal(errPick)
@@ -483,42 +487,108 @@ func TestSessionAffinityExplicitBindingsAreScopedPerKeyProfile(t *testing.T) {
 		return auth, opts
 	}
 
-	if got, _ := pick(keyA); got.ID != authA.ID {
+	if got, _ := pick(keyA, scopeA, "shared-session"); got.ID != authA.ID {
 		t.Fatalf("key A Pick() = %s, want its preferred auth-a", got.ID)
 	}
-	gotB, optsB := pick(keyB)
+	gotB, optsB := pick(keyB, scopeB, "shared-session")
 	if gotB.ID != authB.ID {
 		t.Fatalf("key B Pick() = %s, want its preferred auth-b, not key A's binding", gotB.ID)
 	}
-	if got, _ := pick(keyA); got.ID != authA.ID {
+	if got, _ := pick(keyA, scopeA, "shared-session"); got.ID != authA.ID {
 		t.Fatalf("key A rebinding = %s, want auth-a", got.ID)
+	}
+	modelKey := canonicalModelKey(stickyProfileModel)
+	boundID := func(session string) string {
+		opts := stickyProfileOptions("explicit", session)
+		id, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		return cliproxysession.BoundSessionIdentity(id)
+	}
+	sessionKey := boundID("shared-session")
+	if authID, ok := selector.cache.Get(sessionAffinityCacheKey("codex", sessionKey, modelKey, scopeA)); !ok || authID != authA.ID {
+		t.Fatalf("key A binding = %q, %t; want auth-a under key A's caller scope", authID, ok)
 	}
 
 	// A failed result for key B releases only key B's binding.
 	selector.OnResult(Result{AuthID: authB.ID, Provider: "codex", Model: stickyProfileModel, Options: optsB,
 		Error: &Error{Code: "rate_limited", HTTPStatus: http.StatusTooManyRequests}})
-	if _, ok := selector.cache.Get(sessionBindingKey("codex", cliproxysession.BoundSessionIdentity("shared-session"), canonicalModelKey(stickyProfileModel), "key:key-b")); ok {
+	if _, ok := selector.cache.Get(sessionAffinityCacheKey("codex", sessionKey, modelKey, scopeB)); ok {
 		t.Fatal("key B failure kept key B's binding")
 	}
-	if got, _ := pick(keyA); got.ID != authA.ID {
+	if got, _ := pick(keyA, scopeA, "shared-session"); got.ID != authA.ID {
 		t.Fatalf("key A after key B failure = %s, want auth-a", got.ID)
 	}
 
-	// Two keys on the shared profile share one binding, as before.
-	sharedOne := withRoutingProfile(context.Background(), &routingProfile{keyHash: "shared-1", sticky: true})
-	sharedTwo := withRoutingProfile(context.Background(), &routingProfile{keyHash: "shared-2", sticky: true})
-	opts := stickyProfileOptions("explicit", "shared-profile-session")
-	first, errFirst := selector.Pick(sharedOne, "codex", stickyProfileModel, opts, auths)
-	if errFirst != nil {
-		t.Fatal(errFirst)
-	}
-	if _, scoped := opts.Metadata[cliproxyexecutor.SessionAffinityScopeMetadataKey]; scoped {
-		t.Fatal("shared-profile request carries a binding scope")
-	}
+	// Keys on the shared profile are scoped per caller too: one caller keeps its
+	// binding across requests.
+	shared := withRoutingProfile(context.Background(), &routingProfile{keyHash: "shared-1", sticky: true})
+	scopeShared := cliproxysession.CallerScope("client-key-shared")
+	first, _ := pick(shared, scopeShared, "shared-profile-session")
 	for range 3 {
-		second, errSecond := selector.Pick(sharedTwo, "codex", stickyProfileModel, stickyProfileOptions("explicit", "shared-profile-session"), auths)
-		if errSecond != nil || second.ID != first.ID {
-			t.Fatalf("shared-profile key Pick() = %v, %v; want the shared binding %s", second, errSecond, first.ID)
+		if second, _ := pick(shared, scopeShared, "shared-profile-session"); second.ID != first.ID {
+			t.Fatalf("shared-profile caller Pick() = %s, want its binding %s", second.ID, first.ID)
 		}
 	}
+	if _, ok := selector.cache.Get(sessionAffinityCacheKey("codex", boundID("shared-profile-session"), modelKey, "")); ok {
+		t.Fatal("caller-scoped binding was also stored without a caller scope")
+	}
+}
+
+// Upstream's per-model rebind-on-models meets the fork's soft quota reserve on a
+// bound session. A soft reserve never moves a live binding, for a rebind-never model
+// or any other. When the bound credential cools down, a rebind-never model refuses
+// the request and keeps the binding, while an unlisted model rebinds to the
+// pipeline's choice, which the soft reserve steers away from the reserved credential.
+func TestSessionAffinityRebindOnModelsKeepsSoftReservedBinding(t *testing.T) {
+	const (
+		pinnedModel = "rebind-never-model"
+		freeModel   = "rebind-any-model"
+	)
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: NewPipelineSelector(func() internalconfig.SelectionConfig {
+			return internalconfig.SelectionConfig{Primary: internalconfig.SelectionReserves, Tiebreak: internalconfig.SelectionRoundRobin}
+		}),
+		TTL:            time.Hour,
+		RebindOnModels: []string{pinnedModel},
+	})
+	t.Cleanup(selector.Stop)
+
+	observedAt := time.Now().Add(-time.Minute)
+	soft := reserveSpecAuth("a-soft", reserveSpec{mode: QuotaReserveModeSoft, used: 10}, observedAt)
+	free := reserveSpecAuth("b-free", reserveSpec{}, observedAt)
+	auths := []*Auth{soft, free}
+	ctx := stickyProfileContext("key-rebind", true)
+	pick := func(model, session string) (*Auth, error) {
+		return selector.Pick(ctx, "codex", model, stickyProfileOptions("explicit", session), auths)
+	}
+	expect := func(model, session, want string) {
+		t.Helper()
+		got, errPick := pick(model, session)
+		if errPick != nil || got == nil || got.ID != want {
+			t.Fatalf("Pick(%s, %s) = %v, %v; want %s", model, session, got, errPick, want)
+		}
+	}
+
+	for _, model := range []string{pinnedModel, freeModel} {
+		expect(model, "bound", soft.ID)
+	}
+
+	// The soft reserve becomes active: bound sessions stay, new sessions avoid it.
+	soft.Quota = reserveQuota(time.Now().Add(-time.Second), 90, time.Hour)
+	for _, model := range []string{pinnedModel, freeModel} {
+		expect(model, "bound", soft.ID)
+		expect(model, "fresh-"+model, free.ID)
+	}
+
+	// The bound credential cools down.
+	coolReserveAuth(soft, time.Now().Add(10*time.Minute))
+	if got, errPick := pick(pinnedModel, "bound"); errPick == nil {
+		t.Fatalf("rebind-never Pick() = %v, want the bound credential's error instead of a failover", got)
+	}
+	expect(freeModel, "bound", free.ID)
+
+	// After the cooldown the rebind-never session returns to its binding despite the
+	// active soft reserve, while the unlisted model stays on its new binding.
+	soft.Quota = reserveQuota(time.Now().Add(-time.Second), 90, time.Hour)
+	expect(pinnedModel, "bound", soft.ID)
+	expect(freeModel, "bound", free.ID)
 }

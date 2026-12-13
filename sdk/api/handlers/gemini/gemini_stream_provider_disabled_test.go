@@ -40,20 +40,25 @@ func geminiStreamProviderDisabledRefusal(t *testing.T) error {
 }
 
 // A refusal that arrives after a pre-first-token keep-alive committed the Gemini
-// or Interactions stream is written in-band; it must keep its own type and code
-// instead of the 403 default (insufficient_quota).
+// or Interactions stream is written in-band; it must keep its provider_disabled
+// marker instead of the 403 default: the Interactions event as its OpenAI type
+// and code (not insufficient_quota), the streamGenerateContent frame as the
+// ErrorInfo reason of a Google RPC error that genai still decodes.
 func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	refusal := geminiStreamProviderDisabledRefusal(t)
 	for _, tc := range []struct {
-		name    string
-		path    string
-		forward func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage)
+		name string
+		path string
+		// rawFrame is set for streamGenerateContent, which writes the error as a raw
+		// JSON frame (no "event: error" or "data:") so the genai SDK decodes it.
+		rawFrame bool
+		forward  func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage)
 	}{
-		{"generate content", "/v1beta/models/gemini-stream-disabled-model:streamGenerateContent", func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
+		{"generate content", "/v1beta/models/gemini-stream-disabled-model:streamGenerateContent", true, func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
 			h.forwardGeminiStream(c, c.Writer.(http.Flusher), "", func(error) {}, make(chan []byte), errs)
 		}},
-		{"interactions", "/v1beta/interactions", func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
+		{"interactions", "/v1beta/interactions", false, func(h *GeminiAPIHandler, c *gin.Context, errs <-chan *interfaces.ErrorMessage) {
 			h.forwardInteractionsStream(c, c.Writer.(http.Flusher), func(error) {}, make(chan []byte), errs)
 		}},
 	} {
@@ -69,6 +74,26 @@ func TestGeminiCommittedStreamRefusalKeepsProviderDisabledCode(t *testing.T) {
 			tc.forward(h, c, errs)
 
 			body := recorder.Body.String()
+			if tc.rawFrame {
+				// genai decodes the frame as an APIError (integer code), so the
+				// refusal keeps the Google RPC shape and carries provider_disabled
+				// as its ErrorInfo reason.
+				if strings.HasPrefix(body, "event:") || !strings.HasSuffix(body, "\n\n") {
+					t.Fatalf("body = %q, want a raw JSON error frame", body)
+				}
+				_, apiErrors := parseGoGenAIStream(t, recorder.Body.Bytes())
+				if len(apiErrors) != 1 {
+					t.Fatalf("api errors = %+v, want one; body=%q", apiErrors, body)
+				}
+				apiErr := apiErrors[0]
+				if apiErr.Code != http.StatusForbidden || apiErr.Status != "PERMISSION_DENIED" || apiErr.Message != geminiStreamDisabledMessage {
+					t.Fatalf("api error = %+v, want 403 PERMISSION_DENIED %q", apiErr, geminiStreamDisabledMessage)
+				}
+				if len(apiErr.Details) != 1 || apiErr.Details[0]["@type"] != "type.googleapis.com/google.rpc.ErrorInfo" || apiErr.Details[0]["reason"] != "provider_disabled" {
+					t.Fatalf("api error details = %v, want an ErrorInfo with reason provider_disabled", apiErr.Details)
+				}
+				return
+			}
 			data := ""
 			for _, line := range strings.Split(body, "\n") {
 				if payload, ok := strings.CutPrefix(line, "data: "); ok {

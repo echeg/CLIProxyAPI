@@ -28,6 +28,32 @@ func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	}
 }
 
+func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testing.T) {
+	data, _ := GetCodexClientModelsSnapshot()
+	var payload codexClientModelsPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("unmarshal embedded catalog: %v", err)
+	}
+
+	bySlug := make(map[string]map[string]any, len(payload.Models))
+	for _, model := range payload.Models {
+		if slug, ok := model["slug"].(string); ok {
+			bySlug[slug] = model
+		}
+	}
+
+	for _, slug := range []string{"gpt-6.2-sol", "gpt-5.5"} {
+		model, exists := bySlug[slug]
+		if !exists {
+			t.Fatalf("embedded catalog missing %s", slug)
+		}
+		mods, ok := model["input_modalities"].([]any)
+		if !ok || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+			t.Fatalf("embedded %s input_modalities = %#v, want [text image]", slug, model["input_modalities"])
+		}
+	}
+}
+
 func TestValidateCodexClientModelsJSON(t *testing.T) {
 	validDefault := testCodexClientModel("gpt-5.5", 1)
 	validOther := testCodexClientModel("gpt-5.6-sol", 2)
@@ -212,17 +238,33 @@ func testCodexClientCatalog(t *testing.T, models ...map[string]any) []byte {
 }
 
 func TestCodexClientModelSupportsServiceTier(t *testing.T) {
-	if !CodexClientModelSupportsServiceTier("gpt-6.2-sol", "priority") {
-		t.Fatal("gpt-6.2-sol priority = false, want true")
+	// The embedded catalog is regenerated upstream and its tiers change, so
+	// the lookup is checked against a fixture catalog.
+	original, _ := GetCodexClientModelsSnapshot()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "test cleanup"); err != nil {
+			t.Fatalf("restore original catalog: %v", err)
+		}
+	})
+	ultra := testCodexClientModel("tier-ultra", 1)
+	ultra["service_tiers"] = []map[string]any{{"id": "priority"}, {"id": "ultrafast"}}
+	none := testCodexClientModel("tier-none", 2)
+	none["service_tiers"] = []map[string]any{}
+	if _, err := loadCodexClientModelsFromBytes(testCodexClientCatalog(t, ultra, none), "test"); err != nil {
+		t.Fatalf("load fixture catalog: %v", err)
 	}
-	if !CodexClientModelSupportsServiceTier("gpt-6.2-sol", "ultrafast") {
-		t.Fatal("gpt-6.2-sol ultrafast = false, want true")
+
+	if !CodexClientModelSupportsServiceTier("tier-ultra", "priority") {
+		t.Fatal("tier-ultra priority = false, want true")
 	}
-	if CodexClientModelSupportsServiceTier("gpt-6.2-sol", "flex") {
-		t.Fatal("gpt-6.2-sol flex = true, want false")
+	if !CodexClientModelSupportsServiceTier(" tier-ultra ", "ultrafast") {
+		t.Fatal("tier-ultra ultrafast = false, want true")
 	}
-	if CodexClientModelSupportsServiceTier("gpt-5.5", "priority") {
-		t.Fatal("gpt-5.5 priority = true, want false")
+	if CodexClientModelSupportsServiceTier("tier-ultra", "flex") {
+		t.Fatal("tier-ultra flex = true, want false")
+	}
+	if CodexClientModelSupportsServiceTier("tier-none", "priority") {
+		t.Fatal("tier-none priority = true, want false")
 	}
 	if CodexClientModelSupportsServiceTier("gpt-unlisted", "priority") {
 		t.Fatal("unlisted model priority = true, want false")
