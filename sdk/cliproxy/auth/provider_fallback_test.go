@@ -985,6 +985,62 @@ func TestAPIFallbackServesCrossAccountSessionWhileAntigravityCools(t *testing.T)
 	}
 }
 
+// The Codex leg of a Claude -> Codex fallback serves the request on another provider,
+// which is no account switch of the session, although both legs share one credential
+// tracker: its attempt carries no cross-account flag, and its success leaves the
+// session's other bindings, such as an Antigravity binding of another model, without
+// cross-account history.
+func TestClaudeCodexFallbackLegIsNoCrossAccountFailover(t *testing.T) {
+	for _, path := range []string{"execute", "stream"} {
+		t.Run(path, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			m.SetRetryConfig(0, 0, 0)
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: NewPipelineSelector(m.SharedSelection), TTL: time.Hour})
+			t.Cleanup(selector.Stop)
+			m.SetSelector(selector)
+			cfg := &internalconfig.Config{}
+			cfg.Routing.Providers.Claude.Fallback = internalconfig.ProviderFallbackConfig{Target: internalconfig.ProviderFallbackCodex, Mappings: []internalconfig.ClaudeFallbackMapping{{From: apiFallbackModel, To: apiFallbackModel}}}
+			m.SetConfig(cfg)
+			var codexCrossAccount []bool
+			m.RegisterExecutor(&claudeFallbackExecutor{provider: "claude", run: func(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "subscription down"}
+			}})
+			m.RegisterExecutor(&claudeFallbackExecutor{provider: "codex", run: func(_ *Auth, _ cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				flag, _ := opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool)
+				codexCrossAccount = append(codexCrossAccount, flag)
+				return cliproxyexecutor.Response{Payload: []byte("codex")}, nil
+			}})
+			for _, spec := range []providerPolicyTestAuth{{t.Name() + "-claude", "claude", AuthKindOAuth, ""}, {t.Name() + "-codex", "codex", AuthKindOAuth, ""}} {
+				registry.GetGlobalRegistry().RegisterClient(spec.id, spec.provider, []*registry.ModelInfo{{ID: apiFallbackModel}})
+				id := spec.id
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+				if _, errRegister := m.Register(WithSkipPersist(context.Background()), providerPolicyAuth(spec)); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			headers := http.Header{"X-Session-Id": {"codex-fallback-leg-session"}}
+			id, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+			id = cliproxysession.BoundSessionIdentity(id)
+			if id == "" {
+				t.Fatal("test request did not provide an explicit session")
+			}
+			agKey := sessionAffinityCacheKey("antigravity", id, "codex-fallback-leg-other-model", "")
+			selector.cache.setSessionAliasesPreserveForeignOwners("ag-a", "antigravity", id, agKey, false, []string{agKey}, nil, "")
+
+			body, err := runFallbackPath(context.Background(), m, path, []string{"claude"}, cliproxyexecutor.Request{Model: apiFallbackModel}, cliproxyexecutor.Options{Headers: headers})
+			if err != nil || body != "codex" {
+				t.Fatalf("request = %q, %v; want the Codex fallback", body, err)
+			}
+			if !reflect.DeepEqual(codexCrossAccount, []bool{false}) {
+				t.Fatalf("Codex attempts cross-account = %v, want one attempt without the flag", codexCrossAccount)
+			}
+			if _, _, authID, crossAccount, ok := selector.cache.PeekWithBinding(agKey); !ok || authID != "ag-a" || crossAccount {
+				t.Fatalf("Antigravity binding = (%q, cross-account %t, ok %t), want ag-a without cross-account history", authID, crossAccount, ok)
+			}
+		})
+	}
+}
+
 // A token count pins no Antigravity continuation, so a count that carries a
 // continuationToken still falls back when no Antigravity credential was tried.
 func TestAPIFallbackCountKeepsFallbackWithAntigravityToken(t *testing.T) {

@@ -366,6 +366,7 @@ func executeWithProviderFallback[T any](m *Manager, ctx context.Context, provide
 		var zero T
 		return zero, ctx.Err()
 	}
+	forgetPrimaryLegAttempts(ctx)
 	var result T
 	var errFallback error
 	if fallback.target == config.ProviderFallbackAPI {
@@ -401,6 +402,23 @@ func executeWithProviderFallback[T any](m *Manager, ctx context.Context, provide
 		return zero, primaryErr
 	}
 	return result, errFallback
+}
+
+// forgetPrimaryLegAttempts clears the credentials the primary leg attempted from the
+// tracker both legs share. Only the cross-account check reads them
+// (isCrossAccountFailoverAttempt): the fallback leg serves the request on another
+// provider or credential class, which is no account switch of the session, so its
+// first credential must not count the primary leg's as an earlier account. Otherwise
+// its success marks every binding of the session, an Antigravity one of another model
+// included, as having switched accounts. The replay state stays shared.
+func forgetPrimaryLegAttempts(ctx context.Context) {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return
+	}
+	attempts.mu.Lock()
+	attempts.ids = make(map[string]struct{})
+	attempts.mu.Unlock()
 }
 
 // isFallbackSelectionError reports whether a fallback leg failed before reaching an
