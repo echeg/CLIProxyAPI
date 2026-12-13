@@ -128,17 +128,18 @@
 - [x] run `go test ./sdk/cliproxy/auth/...` - must pass before task 3
 
 ### Task 3: Verify acceptance criteria
-- [ ] verify success criteria:
+- [x] verify success criteria (covered by TestCodexClientVersionGate_* failover/all-fail/precedence/stream tests, TestMatchRequestScopedErrorActionCodexClientVersionGate, TestResolveRequestScopedErrorRules*, TestUsageReporterTagsCodexClientVersionGateAsRequestScoped, and the unchanged TestCodexStructuredModelNotFound_* guard; all pass):
   - no model cooldown for the gate 400, and the next credential is tried;
   - when all credentials fail, the original 400 reaches the caller with no cooldowns;
   - a config rule overrides the built-in rule;
   - a regular `model_not_found` still cools;
   - both stream paths behave the same;
   - usage tags the gate 400 as request-scoped without config
-- [ ] run `go build ./...`
-- [ ] run `go vet ./sdk/cliproxy/auth/... ./internal/runtime/executor/helps/...`
-- [ ] run `go test ./sdk/cliproxy/auth/... ./internal/runtime/executor/...`
-- [ ] run the project linter if configured (`golangci-lint run ./sdk/cliproxy/auth/... ./internal/runtime/executor/helps/...` when available) and fix reported issues
+- [x] run `go build ./...`
+- [x] run `go vet ./sdk/cliproxy/auth/... ./internal/runtime/executor/helps/...`
+- [x] run `go test ./sdk/cliproxy/auth/... ./internal/runtime/executor/...`
+- [x] run the project linter if configured (`golangci-lint run ./sdk/cliproxy/auth/... ./internal/runtime/executor/helps/...` when available) and fix reported issues
+  - note: golangci-lint is not configured for this project: there is no `.golangci*` file, it is not in CI or the Makefile, and AGENTS.md specifies `gofmt` + `go build`. A default-config run reports 102 issues (unused/staticcheck/errcheck/ineffassign), none of them in code this branch adds or changes. `gofmt -l` and `go vet` are clean on the touched packages
 
 ### Task 4: [Final] Update documentation
 - [ ] in `config.example.yaml`, in the OAuth provider request-scoped error rules section (~`:1438`), add a short comment: codex has a built-in `continue` rule for the client-version gate 400 ("when using Codex with a ChatGPT account"); it is evaluated only after the auth's effective configured rules produce no match
