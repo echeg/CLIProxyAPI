@@ -1,38 +1,44 @@
 # Clear stale quota cooldown after a successful usage probe
 
 ## Overview
-- **Problem.** When Codex or Claude credentials get a 429 usage limit, CPA puts them in a `credential_quota` cooldown. The cooldown lasts until the reset time from the error, which can be days away. When the provider restores quota early (a used reset credit, an early weekly reset), the usage probe (`POST /v8/management/requests/api-call` against `wham/usage` / `api/oauth/usage`) records the new observation. It does not touch the cooldown (`docs/management-api-v8.md:157-161`).
+- **Problem.** When Codex or Claude credentials get a 429 usage limit, CPA puts them in a `credential_quota` cooldown. The cooldown lasts until the reset time from the error, which can be days away. When the provider restores quota early (a used reset credit, an early weekly reset), the usage probe records the new observation. That probe is a GET to `wham/usage` / `api/oauth/usage`, sent through `POST /v8/management/requests/api-call`. It does not touch the cooldown (`docs/management-api-v8.md:200`).
 - **Result.** The panel shows 100% remaining while the router still skips the credential.
 - **Live example, 2026-12-13.** The probe at 11:18 showed andreas/maria/eirini with `Used-Percent: 0` and `Limit-Reached: false`. Their cooldowns still ran until 13.12 16:00 and 15.12 09:51, so three Pro accounts sat idle until someone called `/routing/cooldown/reset` by hand.
-- **Change.** A successful probe that shows every quota window available, on a credential with an active quota block, runs the same reset as `POST /v8/management/routing/cooldown/reset` (`Manager.ResetQuota`).
+- **Change.** A successful probe that shows every probed quota window available, on a credential with an active auth-level `credential_quota` block, runs the same reset as `POST /v8/management/routing/cooldown/reset` (`Manager.ResetQuota`). The check and the reset run inside one critical section.
 
 ## Decisions
-- **Context**: the probe already parses the quota windows (`internal/api/handlers/management/api_tools_quota.go:78-169`) and records them via `Manager.ObserveQuotaProbe` (`sdk/cliproxy/auth/quota_probe.go:13-42`). The only question is what to clear and when.
-- **Chosen approach** (user's choice, 2026-12-13): call the existing `Manager.ResetQuota`, the same action as the manual cooldown reset button.
-  - Trigger only when the credential currently has an active quota block (`hasActiveQuotaBlock`, `sdk/cliproxy/auth/types.go:1485`). A routine panel refresh on a healthy credential must not wipe unrelated cooldowns.
+- **Context**: the probe already parses the quota windows (`internal/api/handlers/management/api_tools_quota.go`, `quotaProbeHeaders` / `addCodexProbeWindow`) and records them via `Manager.ObserveQuotaProbe` (`sdk/cliproxy/auth/quota_probe.go`). The only question is what to clear and when.
+- **Chosen approach** (user's choice, 2026-12-13): reuse the reset logic of `Manager.ResetQuota` (`sdk/cliproxy/auth/conductor_cooldown.go:1656`), the same action as the manual cooldown reset button.
+  - Trigger only on an active **auth-level** `credential_quota` block: `Quota.Exceeded && Quota.Reason == "credential_quota" && Quota.NextRecoverAt.After(now)`. This is the condition `devinQuotaObservationRestored` uses (`conductor_refresh.go:1173`). It is narrower than `hasActiveQuotaBlock`, which also fires on model-scoped blocks the probe cannot see.
   - The trigger covers both Codex and Claude.
-- **Accepted side effect**: `ResetQuota` clears every model state through `resetModelState`, not only quota ones. When it fires, it also drops `transient_error` (502), `model_not_supported` (400) and similar model cooldowns on that credential. The router may then hit those errors once more and cool the model down again.
+- **Accepted side effect**: `ResetQuota` clears every model state through `resetModelState`, not only quota ones, and also clears forced cooldown deadlines (`clearCooldownStateForAuth`). When it fires, it also drops `transient_error` (502), `model_not_supported` (400), forced and similar cooldowns on that credential. The router may then hit those errors once more and cool the model down again.
 - **Rejected alternatives**:
-  - release only `quota`/`credential_quota` states, following `applyDevinQuotaRestoration` (`sdk/cliproxy/auth/conductor_refresh.go:987-1047`). It is more precise, but it is a new code path. The user preferred reusing the manual reset.
+  - release only `quota`/`credential_quota` states, following `applyDevinQuotaRestoration` (`sdk/cliproxy/auth/conductor_refresh.go:1209`). It is more precise, but it is a new code path. The user preferred reusing the manual reset.
   - Codex only. The Claude probe already yields 5h/7d utilization, so the same criterion covers it at no extra cost.
-- **Sequencing**: run this plan **after** `20261212-merge-upstream-v8-1-23` lands (user's choice). That merge lists `quota_probe.go` as fork-only and likely to break at compile time. This plan must be written against the merged code. If file or function names moved, follow them, not the line numbers below.
+- **Sequencing**: the upstream merge `20261212-merge-upstream-v8-1-23` has landed on `main` (`6fcec6c72`). The references below are against the merged code.
 - **Verified facts**:
-  - Normal successful responses deliberately keep an active `credential_quota` (`sdk/cliproxy/auth/conductor_cooldown.go:1644-1655`). This change applies only to probes.
-  - A probe already rejects stale observations: `current.Quota.ObservedAt.After(startedAt)`, registration epoch, account id and credentials changed (`quota_probe.go:26-33`).
-  - `ResetQuota` (`conductor_cooldown.go:1094-1188`) takes the per-auth mutation lock, persists, refreshes registry projections and the scheduler, and does nothing to a disabled or terminally unauthorized credential's status.
-  - The Codex probe yields `X-Codex-Limit-Reached`, `X-Codex-Allowed`, `X-Codex-{Primary,Secondary}-Used-Percent`. The Claude probe yields `Anthropic-Ratelimit-Unified-{5h,7d}-Utilization` as a 0-1 fraction (`api_tools_quota.go:93-110`).
-  - `TestManagerObserveQuotaProbePreservesRuntimeState` (`sdk/cliproxy/auth/quota_probe_test.go:11-55`) currently asserts that a probe at 25% used keeps a `credential_quota` cooldown. It must be rewritten.
+  - Normal successful responses deliberately keep an active `credential_quota` (`sdk/cliproxy/auth/conductor_cooldown.go:2325`). This change applies only to probes.
+  - A probe already rejects stale observations: `current.Quota.ObservedAt.After(startedAt)`, registration epoch, account id and credentials changed (`quota_probe.go`). `markResult` bumps both `UpdatedAt` and `Quota.ObservedAt` on a 429.
+  - `ResetQuota` takes `lockAuthMutation(authID)` and then `m.mu`. It resets all model states and cooldowns, persists, then outside `m.mu` refreshes registry projections, the cooldown store and the scheduler. It does not re-check anything, so the decision must be made under the same locks.
+  - `ObserveQuotaProbe` currently takes only `m.mu`, not the mutation lock.
+  - `registerLocked` sets `UpdatedAt = time.Now()` (`conductor_lifecycle.go:252`), and `Register` clears cooldowns of disabled auths. Test fixtures must set these fields directly on `manager.auths[id]` after `Register`.
+  - The Codex probe yields `X-Codex-Limit-Reached` / `X-Codex-Allowed` only when the JSON fields are present. `addCodexProbeWindow` silently drops a present but invalid window. The Claude probe yields `Anthropic-Ratelimit-Unified-{5h,7d}-Utilization` as a 0-1 fraction.
+  - `subscriptionRemainingForAuth` (`sdk/cliproxy/auth/quota_reserve.go:322`) already reads the Codex primary/secondary and Claude 5h/7d signals and returns the most constrained remaining percent.
+  - `TestManagerObserveQuotaProbePreservesRuntimeState` (`sdk/cliproxy/auth/quota_probe_test.go:11`) asserts that a probe at 25% used keeps a `credential_quota` cooldown. It must be adjusted.
 
 ## Context (from discovery)
 - Files/components involved:
   - `sdk/cliproxy/auth/quota_probe.go`: `ObserveQuotaProbe`, where the trigger goes
-  - `sdk/cliproxy/auth/conductor_cooldown.go`: `ResetQuota`, reused as is
-  - `sdk/cliproxy/auth/types.go`: `hasActiveQuotaBlock`
-  - `sdk/cliproxy/auth/quota_signals.go`: signal names and the merged `QuotaState`
-  - `internal/api/handlers/management/api_tools_quota.go`: `observeAPICallQuota`, which calls the manager; no change expected
-  - `docs/management-api-v8.md`: :113, :157-161, :1089, :1277
-- Related patterns: the Devin restoration (`conductor_refresh.go:959-1047`) requires an observation newer than the stored one and `existing.UpdatedAt` before releasing quota. Reuse the same freshness idea.
-- Tests: `sdk/cliproxy/auth/quota_probe_test.go`, `internal/api/handlers/management/api_tools_quota_test.go` (`TestAPICallV8ObservesQuota...`, `httptest.NewTLSServer`), `conductor_availability_test.go:108` (ResetQuota).
+  - `sdk/cliproxy/auth/conductor_cooldown.go`: `ResetQuota`, split into a locked core plus the post-unlock refresh
+  - `sdk/cliproxy/auth/quota_reserve.go`: `subscriptionRemainingForAuth`, reused for the predicate
+  - `sdk/cliproxy/auth/conductor_persistence.go:17`: `lockAuthMutation`
+  - `internal/api/handlers/management/api_tools_quota.go`: `addCodexProbeWindow` / Claude window parsing, which must mark an incomplete probe
+  - `docs/management-api-v8.md`: :153, :200, :1007, :1133
+- Related patterns: the Devin restoration (`conductor_refresh.go:1173-1257`) releases quota only on a fresh observation and an auth-level `credential_quota` block.
+- Tests:
+  - `sdk/cliproxy/auth/quota_probe_test.go`
+  - `internal/api/handlers/management/api_tools_quota_test.go`: `TestQuotaProbeHeaders`, `TestAPICallV8ObservesQuotaWithoutChangingLegacyAPICall`, which uses a TLS server and swaps `http.DefaultTransport`
+  - `conductor_availability_test.go`: `ResetQuota`
 
 ## Development Approach
 - **Testing approach**: Regular (code first, then tests)
@@ -53,7 +59,7 @@
 
 ## Testing Strategy
 - **Unit tests**: required for every task (see Development Approach above)
-- **E2E tests**: none in this repo for this area; the management handler test with `httptest.NewTLSServer` covers the HTTP path
+- **E2E tests**: none in this repo for this area; the management handler test with a TLS server covers the HTTP path
 
 ## Progress Tracking
 - Mark completed items with `[x]` immediately when done
@@ -66,57 +72,77 @@
 - **Implementation Steps** (`[ ]` checkboxes): code changes, tests, documentation updates in this repo
 - **Post-Completion** (no checkboxes): deploy and live verification
 
+## Decision Log
+- 2026-12-13 grill: **accepted** - trigger narrowed from `hasActiveQuotaBlock` to an auth-level `credential_quota` block (Decisions, Task 2). The probe does not see model-scoped Codex additional limits or short Claude 429s (`quota_signals.go:186-240`, `api_tools_quota.go` Claude parsing).
+- 2026-12-13 grill: **accepted** - the check and the reset now run in one critical section under `lockAuthMutation` + `m.mu`, via a `resetQuotaLocked` core extracted from `ResetQuota` (Task 2, Technical Details); the "accepted race" bullet was removed - decided by grill: `ResetQuota` re-checks nothing after re-locking (`conductor_cooldown.go:1656-1750`), so a 429, a disable or a credential replacement landing between unlock and reset would be wiped.
+- 2026-12-13 grill: **accepted** - Codex predicate requires `X-Codex-Limit-Reached: false` and `X-Codex-Allowed: true` explicitly present (Task 1) - decided by grill: the parser emits them only when present (`api_tools_quota.go`), so absent flags would read as "available".
+- 2026-12-13 grill: **accepted** - a present but invalid window marks the probe incomplete and blocks the reset (Task 1) - decided by grill: `addCodexProbeWindow` silently drops invalid windows, so a healthy primary plus a broken secondary would look fully available.
+- 2026-12-13 grill: **accepted** - Task 1 reuses `subscriptionRemainingForAuth` instead of a second window parser; unreachable garbage-value test cases dropped - decided by grill: `quota_reserve.go:322` already parses the same signals.
+- 2026-12-13 grill: **accepted** - disabled guard extended to `Status == StatusDisabled` and terminal unauthorized failure, fixtures set disable after `Register` (Task 2) - decided by grill: `Register` clears cooldowns of disabled auths, `conductor_cooldown.go` treats both flags as disabled.
+- 2026-12-13 grill: **accepted** - test fixtures pin `UpdatedAt`/`Quota.ObservedAt` before `startedAt`, Task 3 gets a full valid probe body and a `newCodexUsageTLSServer` helper, plus a test pinning the accepted side effect (Tasks 2-3) - decided by grill: `registerLocked` sets `UpdatedAt = now` (`conductor_lifecycle.go:252`), `addCodexProbeWindow` drops windows without `limit_window_seconds`/reset, the existing TLS server is fixed to `limit_reached: true`.
+- 2026-12-13 grill: **accepted** - line references refreshed against the merged `main`, the "run after merge" gate replaced by a note that the merge landed (`6fcec6c72`); Task 4 trimmed to the mechanical checks; CLIProxyAPIHome note moved to Post-Completion - decided by grill: the merge plan sits in `docs/plans/completed/`, and no code here connects Home to probes.
+- 2026-12-13 grill: **accepted** - forced cooldown deadlines added to the documented side effect - decided by grill: `clearCooldownStateForAuth` clears forced deadlines.
+
 ## Implementation Steps
 
 ### Task 1: Add the "quota available" predicate for probe observations
-- [ ] add an unexported helper in `sdk/cliproxy/auth/quota_probe.go` (e.g. `quotaProbeShowsAvailable(provider string, q QuotaState) bool`) that reads the freshly parsed observation's `Signals`
-- [ ] Codex: true only when `X-Codex-Limit-Reached` is not `true`, `X-Codex-Allowed` is not `false`, at least one window used-percent is present, and every present `X-Codex-{Primary,Secondary}-Used-Percent` is < 100
-- [ ] Claude: true only when at least one of `Anthropic-Ratelimit-Unified-{5h,7d}-Utilization` is present and every present one is < 1.0
-- [ ] unparsable values or no windows → false (never reset on doubtful data)
-- [ ] write table tests for the helper: codex available, limit reached, allowed=false, one window at 100, no windows, garbage value; claude 5h/7d below, one at 1.0, missing both
-- [ ] run `go test ./sdk/cliproxy/auth/...` - must pass before task 2
+- [ ] in `internal/api/handlers/management/api_tools_quota.go`, when a Codex `primary_window`/`secondary_window` or a Claude `five_hour`/`seven_day` object is present in the body but fails validation, set a marker header (e.g. `X-Quota-Probe-Incomplete: true`) instead of only dropping it. Absent windows stay absent.
+- [ ] add an unexported helper in `sdk/cliproxy/auth/quota_probe.go`, `quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool`, that returns false on the incomplete marker and otherwise uses `subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)`. The result must be `ok && percent > 0`.
+- [ ] Codex additionally requires `X-Codex-Limit-Reached == "false"` and `X-Codex-Allowed == "true"` to be present
+- [ ] write table tests for the helper, for both providers: available, limit reached, allowed=false, flags absent, one window at 100% / utilization 1.0, no windows, incomplete marker
+- [ ] extend `TestQuotaProbeHeaders` with a body that has a valid primary and an invalid secondary window, and assert the marker is set
+- [ ] run `go test ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...` - must pass before task 2
 
-### Task 2: Reset quota cooldown from `ObserveQuotaProbe`
-- [ ] in `ObserveQuotaProbe`, under the existing lock, after the merge, decide `shouldReset := quotaProbeShowsAvailable(provider, observation) && current.hasActiveQuotaBlock(now) && !current.Disabled && !current.UpdatedAt.After(startedAt)`. The last condition skips the reset when the credential changed (e.g. a new 429) after the probe was sent.
-- [ ] after unlocking and upserting the scheduler snapshot, call `m.ResetQuota(context.Background(), base.ID)` when `shouldReset`. Log one info line at logrus level `info` with auth id, provider and released models. Log a reset error at `warn` without failing the observation (the function still returns true).
-- [ ] update the doc comment of `ObserveQuotaProbe`: it no longer says "without ... resetting cooldowns". Describe the new conditional reset.
-- [ ] rewrite `TestManagerObserveQuotaProbePreservesRuntimeState`. Keep it as the "no reset" case: a probe at 25% used **on a credential whose block is a 429 but with `Limit-Reached: true`**, or another not-available observation, still preserves state exactly.
-- [ ] add tests:
-  - available probe on a `credential_quota`-blocked credential clears auth and model cooldowns (`quota_blocked` false, `Status` active, `NextRetryAfter` zero)
-  - available probe on a credential without a quota block leaves a `transient_error` model cooldown untouched
-  - available probe whose `startedAt` precedes the credential's `UpdatedAt` does not reset
-  - disabled credential is not reset
+### Task 2: Reset the quota cooldown from `ObserveQuotaProbe` in one critical section
+- [ ] in `conductor_cooldown.go`, split `ResetQuota`:
+  - `resetQuotaLocked(ctx, auth, now)` runs with the mutation lock and `m.mu` held, and returns snapshot, models, the persist error and the cooldown-changed flag
+  - a shared post-unlock helper does the registry projections, the cooldown store and the scheduler upsert
+  - `ResetQuota` keeps its behavior and signature on top of the two
+- [ ] in `ObserveQuotaProbe`, take `m.lockAuthMutation(base.ID)` before `m.mu.Lock()`, keep the existing identity/freshness checks and the observation merge, then compute `shouldReset` under the same locks:
+  - `quotaProbeShowsAvailable(provider, observation, now)`
+  - auth-level `Quota.Exceeded && Quota.Reason == "credential_quota" && Quota.NextRecoverAt.After(now)`
+  - `!Disabled && Status != StatusDisabled && !hasUnauthorizedAuthFailure(current)`
+  - `!UpdatedAt.After(startedAt)`, a conservative pre-filter that also skips when a token refresh landed during the probe
+- [ ] when `shouldReset`, call `resetQuotaLocked` in that critical section, then run the post-unlock helper instead of the plain scheduler upsert. Log one info line (auth id, provider, released models). Log a persist error at `warn`; the function still returns true.
+- [ ] update the doc comment of `ObserveQuotaProbe` to describe the conditional reset
+- [ ] tests (fixtures: after `Register`, set `manager.auths[id].UpdatedAt` and `Quota.ObservedAt` to fixed times before `startedAt`, set `NextRecoverAt` relative to `time.Now()`, use a unique auth id per test):
+  - adjust `TestManagerObserveQuotaProbePreservesRuntimeState` by adding `X-Codex-Limit-Reached: true` to the headers and expected signals, and pinning `UpdatedAt`, so only the predicate blocks the reset
+  - available Codex probe on a `credential_quota`-blocked credential clears auth and model cooldowns (`Quota.Exceeded` false, `Unavailable` false, `NextRetryAfter` zero)
   - Claude variant of the clearing case
-- [ ] run `go test ./sdk/cliproxy/auth/...` - must pass before task 3
+  - an extra `transient_error` model state on that credential is also cleared (pins the accepted side effect)
+  - a model-only `quota` block without an auth-level `credential_quota` is not reset
+  - `UpdatedAt` after `startedAt` does not reset
+  - `Disabled`, `StatusDisabled` and unauthorized-failure credentials are not reset (disable after `Register`, assert the block exists before probing)
+- [ ] the persist-error `warn` path is not unit-tested (`NewManager(nil, nil, nil)` has no store); state that in the test file comment
+- [ ] run `go test -race ./sdk/cliproxy/auth/...` - must pass before task 3
 
 ### Task 3: Cover the management API path
-- [ ] add a test in `internal/api/handlers/management/api_tools_quota_test.go`. It drives `APICallV8` against an `httptest.NewTLSServer` usage endpoint that returns `limit_reached: false` and `used_percent: 0` for a Codex credential in a `credential_quota` cooldown, and asserts the cooldown is gone afterwards.
-- [ ] add the negative case: the same endpoint returning `limit_reached: true` keeps the cooldown
+- [ ] in `api_tools_quota_test.go`, extract `newCodexUsageTLSServer(t, body string)`. It handles the `http.DefaultTransport` swap and cleanup. Make the existing test use it, and do not use `t.Parallel`.
+- [ ] add a test that drives `APICallV8` against that server for a Codex credential in a `credential_quota` cooldown, with body `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`, and asserts through `GetByID` that the cooldown is gone
+- [ ] add the negative case: the same body with an invalid `secondary_window` (e.g. no reset fields) keeps the cooldown
 - [ ] run `go test ./internal/api/handlers/management/...` - must pass before task 4
 
 ### Task 4: Verify acceptance criteria
-- [ ] verify all requirements from Overview are implemented (Codex + Claude, only with an active quota block, uses `ResetQuota`)
-- [ ] verify the race guard and the disabled-credential guard
 - [ ] run `gofmt -l .` (no output) and the compile check from `AGENTS.md`
-- [ ] run `go test ./...`
 - [ ] run `go vet ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...`
+- [ ] run `go test ./...`
 
 ### Task 5: [Final] Update documentation
-- [ ] `docs/management-api-v8.md:157-161`: replace "Probes update observations without clearing cooldowns" with the new rule (available probe + active quota block → same reset as `/routing/cooldown/reset`, including the non-quota model cooldowns it clears)
-- [ ] `docs/management-api-v8.md:113` and `:1089`: adjust the wording so it stays consistent
-- [ ] check `:936-964` (quota reserve "never writes cooldown state") still reads correctly; the reserve itself is unchanged
-- [ ] note in the docs that CLIProxyAPIHome needs a matching change for cluster mode, if Home handles probes
+- [ ] `docs/management-api-v8.md:200`: replace "Probes update observations without clearing cooldowns" with the new rule. An available probe on an auth-level `credential_quota` block triggers the same reset as `/routing/cooldown/reset`, including the non-quota and forced model cooldowns it clears.
+- [ ] `docs/management-api-v8.md:153` and `:1133`: adjust the wording so it stays consistent
+- [ ] check `:1007` (quota reserve "never writes cooldown state") still reads correctly; the reserve itself is unchanged
 
 ## Technical Details
-- Trigger condition, evaluated under `m.mu` on the current auth:
-  `available(observation) && hasActiveQuotaBlock(now) && !Disabled && !UpdatedAt.After(startedAt)`
-- `ResetQuota` runs outside `m.mu`, because it takes the per-auth mutation lock and `m.mu` itself. Calling it while holding `m.mu` would deadlock.
-- Between unlock and `ResetQuota` a new 429 can land. Accepted: it re-cools the credential on the next failure, which is the same race as the manual button.
+- Lock order in `ObserveQuotaProbe`: `lockAuthMutation(base.ID)`, then `m.mu`. This matches `ResetQuota` and `markResult`, so it cannot deadlock against them.
+- Trigger, evaluated in that critical section on the current auth: `available(observation) && authLevelCredentialQuota(now) && notDisabled && !UpdatedAt.After(startedAt)`.
+- Incomplete-probe marker: a synthetic header produced only by `quotaProbeHeaders`. It is stored with the other signals; check that it does not change reserve or selector output, since they ignore unknown keys.
 - The probe response format is unchanged. The panel sees the effect through `quota_blocked` / `cooldowns` in `GET /v8/management/credentials` on its next refresh.
 
 ## Post-Completion
-**Deploy** (see the local deploy notes): build from `main` after the upstream merge, smoke on a copy, back up, then replace `local.clipproxyapi` and kickstart it. Check first that no request is in flight.
+**Deploy** (see the local deploy notes): build from `main`, smoke on a copy, back up, then replace `local.clipproxyapi` and kickstart it. Check first that no request is in flight.
 
 **Live verification**:
 - When a Codex account next hits a usage-limit 429 and the provider resets it early, press Refresh on the Quota page. `GET /v8/management/credentials` should show `quota_blocked: false` and no `credential_quota` cooldowns, and `logs/main.log` should contain the info line.
 - Check that a Refresh on healthy accounts leaves their `transient_error` cooldowns in place.
+
+**Open question**: whether CLIProxyAPIHome (cluster mode) needs a matching change if it ever proxies usage probes. Nothing in this repo connects it today.
