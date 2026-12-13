@@ -402,8 +402,12 @@ func cloneRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule)
 // codexClientVersionGateMatch identifies the Codex backend's client-version
 // gate. OpenAI rejects a model with HTTP 400 ("The '<model>' model is not
 // supported when using Codex with a ChatGPT account.") when the client's
-// Version header is older than the model's minimum. The rejection depends on
-// the request, not on the credential, so it must not cool down credentials.
+// Version header is older than the model's minimum. That rejection depends on
+// the request, not on the credential, so cooling credentials for it would lock
+// up-to-date clients out of the model. OpenAI sends the same message when an
+// account's plan lacks the model; those credentials are not cooled either and
+// are retried on each request. A configured continue-and-cooldown rule with
+// this match restores the cooldown.
 const codexClientVersionGateMatch = "when using Codex with a ChatGPT account"
 
 // builtinRequestScopedErrorRules returns the built-in rules for provider. They

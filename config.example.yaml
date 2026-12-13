@@ -1023,7 +1023,7 @@ upstream:
 #       disable-cooling: false # optional override: true disables cooling, false enables it; omit to inherit global
 #       disable-image-generation: "chat" # optional override (false, true, "chat", "passthrough"); omit to inherit global multimedia.disable-image-generation (also supported per key)
 #       request-retry: 3 # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
-#       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns
+#       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns; checked before the built-in client-version gate rule (see oauth.request-scoped-errors)
 #         - status: 400
 #           match:
 #             - "context_window_exceeded"
@@ -1440,7 +1440,11 @@ oauth:
   # "when using Codex with a ChatGPT account", sent when the client's Version header is older
   # than the model's minimum): the next credential is tried and no cooldown is set. It applies
   # to Codex OAuth and API-key credentials and is evaluated only after the credential's
-  # effective configured rules produce no match, so a configured rule always wins.
+  # effective configured rules produce no match, so a matching configured rule wins.
+  # OpenAI also sends this message when an account's plan does not include the model; those
+  # credentials are not cooled either and are retried on each request. To cool them, add a rule
+  # with the same match and action "continue-and-cooldown" under oauth.request-scoped-errors.codex
+  # (OAuth) or the Codex key's request-scoped-errors (API keys).
   # request-scoped-errors:
   #   vertex:
   #     - status: 400

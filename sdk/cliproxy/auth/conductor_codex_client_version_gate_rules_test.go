@@ -81,6 +81,22 @@ func TestMatchRequestScopedErrorActionCodexClientVersionGate(t *testing.T) {
 			wantOK:     true,
 		},
 		{
+			name: "codex per-auth metadata rule wins over built-in",
+			auth: &Auth{
+				ID:         "codex-oauth",
+				Provider:   "codex",
+				Attributes: map[string]string{"auth_kind": "oauth"},
+				Metadata: map[string]any{"request_scoped_errors": []internalconfig.RequestScopedErrorRule{{
+					Status: http.StatusBadRequest,
+					Match:  []string{codexClientVersionGateMatch},
+					Action: RequestScopedActionContinueAndCooldown,
+				}}},
+			},
+			err:        gateErr,
+			wantAction: RequestScopedActionContinueAndCooldown,
+			wantOK:     true,
+		},
+		{
 			name: "codex oauth unmatched configured rule falls through to built-in",
 			auth: oauthAuth(),
 			cfg: &internalconfig.Config{OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
